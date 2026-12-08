@@ -1,0 +1,931 @@
+"""RAG 私有知识库专家子图：改写扩展 -> 多查询召回(含章节软降级) -> 证据反思多跳 -> 强溯源提炼。
+
+工作流拓扑：
+    START -> rewrite_queries -> retrieve -> evaluate_evidence
+                                   ▲               │
+                                   └── (证据不足且未达上限：生成追查 Query 补查)
+                                                   │ (证据充分或已达最大轮数)
+                                                   ▼
+                                                distill -> END
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+from langgraph.graph import END, START, StateGraph
+
+from deep_research.core.llm import ChatModelProtocol, invoke_structured
+from deep_research.core.schemas import (
+    EvidenceNote,
+    GroundedClaim,
+    RAGDistillOutput,
+    RAGDocumentRouteOutput,
+    RAGEvidenceCheckOutput,
+    RAGQueryRewriteOutput,
+    RAGSectionReadRequest,
+    RAGSubQuery,
+)
+from deep_research.graph.state import RAGResearcherState, SpecialistOutputState
+from deep_research.prompts.researchers import (
+    RAG_DOC_ROUTE_SYSTEM_PROMPT,
+    RAG_DOC_ROUTE_USER_TEMPLATE,
+    RAG_EVIDENCE_EVAL_SYSTEM_PROMPT,
+    RAG_EVIDENCE_EVAL_USER_TEMPLATE,
+    RAG_QUERY_REWRITE_SYSTEM_PROMPT,
+    RAG_QUERY_REWRITE_USER_TEMPLATE,
+    RAG_RESEARCHER_SYSTEM_PROMPT,
+    RAG_RESEARCHER_USER_TEMPLATE,
+)
+from deep_research.services.interfaces import (
+    DocumentSummary,
+    RAGService,
+    RetrievedChunk,
+    SectionInfo,
+    ServiceContainer,
+)
+from deep_research.services.rag import fuse_multi_query_results
+
+logger = logging.getLogger(__name__)
+
+_MULTI_PART_CUE_RE = re.compile(
+    r"(?:对比|比较|异同|差异|区别|分别|以及|同时|结合|一方面|另一方面|"
+    r"\bcompare\b|\bcomparing\b|\bcomparison\b|\bdiffer(?:ence|s)?\b|\bboth\b|\bversus\b|\bvs\.?\b)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_multi_part_query(query: str) -> bool:
+    """保守识别复合/多跳/对比类问句，避免高置信早停误伤需要第 2 轮补查的多证据题。"""
+    q = query.strip()
+    if q.count("?") + q.count("？") >= 2:
+        return True
+    if _MULTI_PART_CUE_RE.search(q):
+        return True
+    return " and " in q.lower() and len(q) >= 75
+
+
+_HIGH_SIGNAL_SECTION_RE = re.compile(
+    r"(?:\bitem\s+\d+[a-z]?\b|\bpart\s+[ivx]+\b|\bnote\s+\d+\b|"
+    r"consolidated\s+statement|balance\s+sheet|cash\s+flow|legal\s+proceeding|"
+    r"risk\s+factor|segment|geographic|income\s+tax|md&a|management.?s\s+discussion|"
+    r"\bchapter\s+\d+\b|\bsection\s+\d+\b|\bappendix\b|"
+    r"第[一二三四五六七八九十百0-9]+[章节编条]|附注|财务报表|诉讼|分部)",
+    re.IGNORECASE,
+)
+
+
+def format_document_catalog(docs: list[DocumentSummary]) -> str:
+    """将文档级轻量名录格式化为紧凑文本，供两级目录导航第 1 步选文档使用。"""
+    if not docs:
+        return "（当前知识库无已索引文档）"
+    lines: list[str] = []
+    for d in docs:
+        sec_preview = " / ".join(d.top_sections[:4]) if d.top_sections else "无显式章节"
+        lines.append(
+            f"- [file_id={d.file_id}] {d.filename} ({d.page_count}p) "
+            f"| 首页标题={d.title_hint} | 代表章节={sec_preview}"
+        )
+    return "\n".join(lines)
+
+
+def _select_compact_sections(sections: list[SectionInfo], max_lines: int = 120) -> list[SectionInfo]:
+    """智能压缩超长章节列表：按文件均衡分配配额，并优先保留高信号顶层/权威披露章节。"""
+    if len(sections) <= max_lines:
+        return sections
+
+    by_file: dict[str, list[tuple[int, SectionInfo]]] = {}
+    for idx, sec in enumerate(sections):
+        by_file.setdefault(sec.file_id, []).append((idx, sec))
+
+    num_files = len(by_file)
+    per_file = max(3, max_lines // max(1, num_files))
+    picked_indices: set[int] = set()
+
+    for items in by_file.values():
+        if len(items) <= per_file:
+            picked_indices.update(idx for idx, _ in items)
+            continue
+        # 三级优先级：Tier 1 权威披露/结构高信号章节 > Tier 2 顶层标题 > Tier 3 其余子章节
+        tier1 = [(idx, s) for idx, s in items if _HIGH_SIGNAL_SECTION_RE.search(s.section_path)]
+        t1_ids = {idx for idx, _ in tier1}
+        tier2 = [(idx, s) for idx, s in items if idx not in t1_ids and " > " not in s.section_path]
+        t12_ids = t1_ids | {idx for idx, _ in tier2}
+        tier3 = [(idx, s) for idx, s in items if idx not in t12_ids]
+
+        chosen: list[tuple[int, SectionInfo]] = []
+        for bucket in (tier1, tier2, tier3):
+            remaining = per_file - len(chosen)
+            if remaining <= 0:
+                break
+            if not bucket:
+                continue
+            if len(bucket) <= remaining:
+                chosen.extend(bucket)
+            else:
+                step = max(1.0, len(bucket) / remaining)
+                for k in range(remaining):
+                    pos = min(len(bucket) - 1, int(k * step))
+                    chosen.append(bucket[pos])
+        picked_indices.update(idx for idx, _ in chosen)
+
+    ordered = [sections[idx] for idx in sorted(picked_indices)]
+    return ordered[:max_lines]
+
+
+def _format_section_catalog(sections: list[SectionInfo], max_lines: int = 120) -> str:
+    """将多文件章节目录格式化为带页码的紧凑文本，供 Query 改写与多跳精读决策。"""
+    if not sections:
+        return "（当前文档未检测到显式章节目录，请将 section_filter 设为 null 直接全库检索）"
+    compact = _select_compact_sections(sections, max_lines=max_lines)
+    lines: list[str] = []
+    for s in compact:
+        page_tag = f" | p.{s.page_start}" if s.page_start is not None else ""
+        lines.append(
+            f"- [file_id={s.file_id} | 文件={s.filename}{page_tag}] "
+            f"{s.section_path} ({s.chunk_count} chunks)"
+        )
+    return "\n".join(lines)
+
+
+def select_routed_file_ids(
+    query: str,
+    rag: RAGService,
+    fast_llm: ChatModelProtocol | None,
+    allowed_file_ids: list[str] | None,
+    llm_call_counter: list[int] | None = None,
+) -> list[str] | None:
+    """两级目录导航第 1 步：文档数 > 3 时先用轻量文档名录锁定 1~3 份候选文档。"""
+    if allowed_file_ids and len(allowed_file_ids) <= 3:
+        return list(allowed_file_ids)
+    list_docs_fn = getattr(rag, "list_documents", None)
+    if not callable(list_docs_fn):
+        return allowed_file_ids
+    try:
+        docs: list[DocumentSummary] = list_docs_fn(file_ids=allowed_file_ids)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("获取文档级名录失败，回退默认范围: %s", exc)
+        return allowed_file_ids
+
+    if len(docs) <= 3:
+        return [d.file_id for d in docs] if docs else allowed_file_ids
+    if fast_llm is None:
+        return allowed_file_ids
+
+    valid_ids = {d.file_id for d in docs}
+    messages = [
+        ("system", RAG_DOC_ROUTE_SYSTEM_PROMPT),
+        (
+            "user",
+            RAG_DOC_ROUTE_USER_TEMPLATE.format(
+                query=query,
+                document_catalog=format_document_catalog(docs),
+            ),
+        ),
+    ]
+    try:
+        if llm_call_counter is not None:
+            llm_call_counter[0] += 1
+        routed = invoke_structured(fast_llm, RAGDocumentRouteOutput, messages)
+        picked = [fid for fid in routed.target_file_ids if fid in valid_ids][:3]
+        if picked:
+            return picked
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("两级目录导航第 1 步文档路由失败，回退全库范围: %s", exc)
+    return allowed_file_ids
+
+
+def resolve_anchor_file_ids(
+    sub_queries: list[RAGSubQuery],
+    routed_file_ids: list[str] | None,
+    allowed_file_ids: list[str] | None,
+) -> list[str]:
+    """为原始查询安全锚点决定目标文件范围（P0：继承一致的文件路由，防跨公司/跨文档串台）。"""
+    if allowed_file_ids:
+        return list(allowed_file_ids)
+    if sub_queries and all(sq.target_file_ids for sq in sub_queries):
+        union_ids = sorted({fid for sq in sub_queries for fid in sq.target_file_ids})
+        if 1 <= len(union_ids) <= 2:
+            return union_ids
+    if routed_file_ids and 1 <= len(routed_file_ids) <= 2:
+        return list(routed_file_ids)
+    return []
+
+
+def execute_section_reads(
+    rag: RAGService,
+    section_reads: list[RAGSectionReadRequest],
+    allowed_file_ids: list[str] | None,
+    max_chunks_per_req: int = 8,
+) -> list[tuple[str, list[RetrievedChunk]]]:
+    """执行多跳反思阶段生成的定向跳章/按页精读请求（严格遵守 allowed_file_ids 授权边界）。"""
+    read_sec_fn = getattr(rag, "read_section", None)
+    read_pages_fn = getattr(rag, "read_pages", None)
+    results: list[tuple[str, list[RetrievedChunk]]] = []
+    for req in section_reads[:2]:
+        fid = (req.file_id or "").strip()
+        if not fid:
+            continue
+        if allowed_file_ids and fid not in allowed_file_ids:
+            continue
+        hits: list[RetrievedChunk] = []
+        label = ""
+        try:
+            if req.start_page is not None and callable(read_pages_fn):
+                end_p = req.end_page if req.end_page is not None else req.start_page
+                hits = read_pages_fn(fid, req.start_page, end_p, max_chunks=max_chunks_per_req)
+                label = f"[read_pages:{fid} p.{req.start_page}-{end_p}]"
+            elif req.section_filter and callable(read_sec_fn):
+                hits = read_sec_fn(fid, req.section_filter, max_chunks=max_chunks_per_req)
+                label = f"[read_section:{fid} {req.section_filter}]"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("定向精读失败 (%s): %s", fid, exc)
+            continue
+        if hits:
+            results.append((label, hits))
+    return results
+
+
+_UNSAFE_CALC_CODE_RE = re.compile(
+    r"\b(?:import\s+(?:os|sys|subprocess|socket|requests|httpx|urllib|shutil|pathlib)|"
+    r"from\s+(?:os|sys|subprocess|socket|requests|httpx|urllib|shutil|pathlib)\b|"
+    r"__import__\s*\(|eval\s*\(|exec\s*\(|open\s*\()",
+    re.IGNORECASE,
+)
+
+
+def _apply_page_diversity_cap(
+    ranked: list[tuple[RetrievedChunk, str]],
+    top_k: int,
+    max_per_page: int = 2,
+) -> list[tuple[RetrievedChunk, str]]:
+    """同页防霸榜多样性控制：多页文档中单页最多占 `max_per_page` 个前排席位（单页 Markdown/TXT 不限流）。"""
+    if max_per_page <= 0 or len(ranked) <= top_k:
+        return ranked[:top_k]
+
+    pages_by_file: dict[str, set[int]] = {}
+    for ch, _ in ranked:
+        if ch.page is not None:
+            pages_by_file.setdefault(ch.file_id, set()).add(ch.page)
+    multi_page_files = {fid for fid, pages in pages_by_file.items() if len(pages) >= 2}
+    if not multi_page_files:
+        return ranked[:top_k]
+
+    selected: list[tuple[RetrievedChunk, str]] = []
+    deferred: list[tuple[RetrievedChunk, str]] = []
+    counts: dict[tuple[str, int], int] = {}
+
+    for pair in ranked:
+        ch = pair[0]
+        if ch.file_id in multi_page_files and ch.page is not None:
+            key = (ch.file_id, ch.page)
+            if counts.get(key, 0) >= max_per_page:
+                deferred.append(pair)
+                continue
+            counts[key] = counts.get(key, 0) + 1
+        selected.append(pair)
+        if len(selected) >= top_k:
+            return selected
+
+    for pair in deferred:
+        selected.append(pair)
+        if len(selected) >= top_k:
+            break
+    return selected
+
+
+def _run_safe_calculation(sandbox: Any, code: str | None) -> str:
+    """在代码沙箱中执行纯数学 Python 验算代码，返回清理后的 stdout（失败或触发安全拦截返回空串）。"""
+    if sandbox is None or not code:
+        return ""
+    cleaned = code.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:python)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    if not cleaned or len(cleaned) > 4000:
+        return ""
+    if _UNSAFE_CALC_CODE_RE.search(cleaned):
+        logger.warning("拦截不安全的 RAG 验算代码片段，跳过沙箱执行。")
+        return ""
+    exec_fn = getattr(sandbox, "execute", None)
+    if not callable(exec_fn):
+        return ""
+    try:
+        res = exec_fn(code=cleaned)
+        if getattr(res, "success", False) and str(getattr(res, "stdout", "")).strip():
+            return str(res.stdout).strip()[:2000]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("RAG 沙箱精确验算执行失败，将回退普通提炼: %s", exc)
+    return ""
+
+
+def merge_and_rerank_pool(
+    rag: RAGService,
+    orig_query: str,
+    query_hits: list[tuple[str, list[RetrievedChunk]]],
+    direct_read_hits: list[tuple[str, list[RetrievedChunk]]],
+    *,
+    top_k: int,
+    rrf_k: int,
+    preserved_pairs: list[tuple[RetrievedChunk, str]] | None = None,
+    max_per_page: int = 2,
+) -> tuple[list[tuple[RetrievedChunk, str]], bool]:
+    """融合首轮保底精排块、多查询 RRF 候选与定向精读块，经 Cross-Encoder 精排并施加同页防霸榜控制。"""
+    pool_k = max(top_k * 2, 16)
+    fused = fuse_multi_query_results(query_hits, top_k=pool_k, rrf_k=rrf_k) if query_hits else []
+    by_id: dict[str, tuple[RetrievedChunk, str]] = {}
+
+    # 1. 优先保底首轮已经高分精排命中的 Top 块，防止第 2 轮多查询 RRF 稀释误删首轮强命中
+    for ch, src_q in (preserved_pairs or [])[:top_k]:
+        by_id.setdefault(ch.chunk_id, (ch, src_q))
+
+    # 2. 合入跨查询 RRF 融合候选
+    for ch, src_q in fused:
+        by_id.setdefault(ch.chunk_id, (ch, src_q))
+
+    # 3. 确保定向精读（read_section / read_pages）读出的块进入 Cross-Encoder 终局候选池
+    for label, chunks in direct_read_hits:
+        for ch in chunks:
+            by_id.setdefault(ch.chunk_id, (ch, label))
+
+    if not by_id:
+        return [], False
+
+    candidates = [pair[0] for pair in by_id.values()]
+    src_map = {cid: pair[1] for cid, pair in by_id.items()}
+    rerank_fn = getattr(rag, "rerank_chunks", None)
+    if callable(rerank_fn) and len(candidates) > 1:
+        rerank_k = min(len(candidates[:28]), max(top_k * 2, 14))
+        reranked, used_rr = rerank_fn(
+            query=orig_query,
+            chunks=candidates[:28],
+            top_k=rerank_k,
+        )
+        ranked_pairs = [(ch, src_map.get(ch.chunk_id, orig_query)) for ch in reranked]
+        return _apply_page_diversity_cap(ranked_pairs, top_k=top_k, max_per_page=max_per_page), used_rr
+
+    ordered = list(by_id.values())
+    return _apply_page_diversity_cap(ordered, top_k=top_k, max_per_page=max_per_page), False
+
+
+def _serialize_evidence_item(chunk: RetrievedChunk, source_query: str) -> dict[str, Any]:
+    """将 `(RetrievedChunk, source_query)` 转为可安全存入 LangGraph State 的字典。"""
+    return {
+        "chunk_id": chunk.chunk_id,
+        "file_id": chunk.file_id,
+        "filename": chunk.filename,
+        "page": chunk.page,
+        "content": chunk.content,
+        "score": float(chunk.score),
+        "section_path": chunk.section_path,
+        "page_role": chunk.page_role,
+        "chunk_kind": chunk.chunk_kind,
+        "source_query": source_query,
+    }
+
+
+def _deserialize_evidence_item(item: dict[str, Any]) -> tuple[RetrievedChunk, str]:
+    """从 State 字典还原 `(RetrievedChunk, source_query)`。"""
+    chunk = RetrievedChunk(
+        chunk_id=str(item["chunk_id"]),
+        file_id=str(item.get("file_id", "")),
+        filename=str(item.get("filename", "")),
+        page=item.get("page"),
+        content=str(item.get("content", "")),
+        score=float(item.get("score", 0.0)),
+        section_path=str(item.get("section_path", "")),
+        page_role=str(item.get("page_role", "body")),
+        chunk_kind=str(item.get("chunk_kind", "text")),
+    )
+    return chunk, str(item.get("source_query", ""))
+
+
+def _format_rag_context(evidence_items: list[dict[str, Any]]) -> tuple[str, str]:
+    """将收集到的证据池格式化为供 LLM 阅读的上下文字符串与 `source_ref` 摘要。"""
+    formatted: list[str] = []
+    refs: list[str] = []
+    for item in evidence_items:
+        filename = item.get("filename", "")
+        page = item.get("page")
+        sec = item.get("section_path", "")
+        loc = f"{filename} p.{page}" if page is not None else filename
+        sec_tag = f" | 章节={sec}" if sec else ""
+        ref_entry = f"{loc} ({sec})" if sec else loc
+        refs.append(ref_entry)
+        formatted.append(
+            f"[chunk_id={item['chunk_id']} | file_id={item.get('file_id', '')} "
+            f"| 来源={loc}{sec_tag} | 类型={item.get('chunk_kind', 'text')} "
+            f"| 召回词={item.get('source_query', '')} | score={float(item.get('score', 0.0)):.2f}]\n"
+            f"{item['content']}"
+        )
+    return "\n\n".join(formatted), "; ".join(dict.fromkeys(refs))
+
+
+def build_rag_researcher_subgraph(services: ServiceContainer):
+    rag_cfg = services.settings.rag
+
+    # ------------------------------------------------------------------
+    # 节点 1：首轮查询改写 + 多 Query 扩展 + 多文件软章节路由
+    # ------------------------------------------------------------------
+    def rewrite_queries_step(state: RAGResearcherState) -> dict[str, Any]:
+        task = state["task"]
+        allowed_file_ids = list(task.target_file_ids) if task.target_file_ids else None
+
+        # 两级目录导航第 1 步：多文档时先通过轻量文档名录锁定 1~3 份最相关候选文档
+        routed_file_ids = select_routed_file_ids(
+            query=task.query,
+            rag=services.rag,
+            fast_llm=services.fast_llm if rag_cfg.enable_query_rewrite else None,
+            allowed_file_ids=allowed_file_ids,
+        )
+
+        # 两级目录导航第 2 步：拉取锁定文档的完整精简章节目录（带页码）
+        try:
+            sections = services.rag.list_sections(file_ids=routed_file_ids)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("获取章节目录失败，将以无目录模式继续: %s", exc)
+            sections = []
+        catalog_text = _format_section_catalog(sections, max_lines=120)
+
+        effective_target_display = routed_file_ids or allowed_file_ids or "全部已上传文档"
+        sub_queries: list[RAGSubQuery] = []
+        if rag_cfg.enable_query_rewrite:
+            messages = [
+                ("system", RAG_QUERY_REWRITE_SYSTEM_PROMPT),
+                (
+                    "user",
+                    RAG_QUERY_REWRITE_USER_TEMPLATE.format(
+                        task_id=task.task_id,
+                        query=task.query,
+                        section_title=task.section_title,
+                        target_file_ids=effective_target_display,
+                        section_catalog=catalog_text,
+                    ),
+                ),
+            ]
+            try:
+                rewritten = invoke_structured(services.fast_llm, RAGQueryRewriteOutput, messages)
+                for sq in rewritten.sub_queries:
+                    clean_q = sq.query.strip()
+                    if not clean_q:
+                        continue
+                    # 仅允许路由到本任务授权的 file_ids，防止越权查到无关文件
+                    scoped_files = (
+                        [fid for fid in sq.target_file_ids if fid in allowed_file_ids]
+                        if allowed_file_ids and sq.target_file_ids
+                        else (sq.target_file_ids or (routed_file_ids or allowed_file_ids or []))
+                    )
+                    sec_filter = sq.section_filter.strip() if sq.section_filter else None
+                    sub_queries.append(
+                        RAGSubQuery(
+                            query=clean_q,
+                            target_file_ids=scoped_files,
+                            section_filter=sec_filter or None,
+                        )
+                    )
+                sub_queries = sub_queries[: rag_cfg.max_sub_queries]
+                # 始终保留 1 条未加章节过滤的原始 Query 作为精确词安全锚点，并继承一致的文件路由防跨文档串台
+                orig_q = task.query.strip()
+                anchor_files = resolve_anchor_file_ids(sub_queries, routed_file_ids, allowed_file_ids)
+                if orig_q and not any(
+                    sq.query.strip().lower() == orig_q.lower() and not sq.section_filter
+                    for sq in sub_queries
+                ):
+                    anchor = RAGSubQuery(
+                        query=orig_q,
+                        target_file_ids=anchor_files,
+                        section_filter=None,
+                    )
+                    if len(sub_queries) >= rag_cfg.max_sub_queries and rag_cfg.max_sub_queries >= 2:
+                        sub_queries = [*sub_queries[: rag_cfg.max_sub_queries - 1], anchor]
+                    else:
+                        sub_queries.append(anchor)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("RAG Query 改写失败，回退使用原始查询词: %s", exc)
+                sub_queries = []
+
+        if not sub_queries:
+            sub_queries = [
+                RAGSubQuery(
+                    query=task.query,
+                    target_file_ids=routed_file_ids or allowed_file_ids or [],
+                    section_filter=None,
+                )
+            ]
+
+        return {
+            "hop_count": 0,
+            "max_hops": rag_cfg.max_retrieval_hops,
+            "section_catalog_text": catalog_text,
+            "routed_file_ids": list(routed_file_ids) if routed_file_ids else [],
+            "pending_queries": [sq.model_dump() for sq in sub_queries],
+            "pending_section_reads": [],
+            "executed_queries": [],
+            "collected_evidence": [],
+            "is_sufficient": False,
+            "missing_aspects": [],
+            "requires_inference": False,
+            "calculation_result": "",
+        }
+
+    # ------------------------------------------------------------------
+    # 节点 2：多 Query 检索（自动开启章节软降级补齐）+ 跨查询/跨轮 RRF 融合
+    # ------------------------------------------------------------------
+    def retrieve_step(state: RAGResearcherState) -> dict[str, Any]:
+        task = state["task"]
+        pending = state.get("pending_queries") or []
+        pending_reads_raw = state.get("pending_section_reads") or []
+        executed = list(state.get("executed_queries") or [])
+        prev_evidence = list(state.get("collected_evidence") or [])
+        routed_file_ids = list(state.get("routed_file_ids") or [])
+        hop_count = int(state.get("hop_count", 0)) + 1
+
+        query_hits: list[tuple[str, list[RetrievedChunk]]] = []
+        direct_read_hits: list[tuple[str, list[RetrievedChunk]]] = []
+        errors: list[str] = []
+
+        # 先把前几轮已经召回的高价值证据按各自 source_query 保留进融合池，同时单独保底首轮精排 Top 块
+        prev_pairs: list[tuple[RetrievedChunk, str]] = []
+        if prev_evidence:
+            prev_grouped: dict[str, list[RetrievedChunk]] = {}
+            for item in prev_evidence:
+                ch, src_q = _deserialize_evidence_item(item)
+                prev_pairs.append((ch, src_q))
+                prev_grouped.setdefault(src_q, []).append(ch)
+            for src_q, ch_list in prev_grouped.items():
+                query_hits.append((src_q, ch_list))
+
+        # 并发执行本轮待查的多条子查询（保持原始顺序，确保 RRF 融合结果确定可复现）
+        valid_queries: list[tuple[str, list[str] | None, str | None]] = []
+        for q_dict in pending:
+            q_str = str(q_dict.get("query", "")).strip()
+            if not q_str:
+                continue
+            q_files_raw = q_dict.get("target_file_ids") or task.target_file_ids or None
+            q_files = list(q_files_raw) if q_files_raw else None
+            q_section = q_dict.get("section_filter") or None
+            executed.append(q_str)
+            valid_queries.append((q_str, q_files, q_section))
+
+        def _exec_one(
+            spec: tuple[str, list[str] | None, str | None],
+        ) -> tuple[str, list[RetrievedChunk], str | None]:
+            q_s, q_f, q_sec = spec
+            try:
+                hits = services.rag.retrieve(
+                    query=q_s,
+                    file_ids=q_f,
+                    top_k=rag_cfg.final_top_k,
+                    section_filter=q_sec,
+                    # 开启章节过滤软降级补齐：数量不足或相关性偏低时自动全库补齐
+                    allow_section_backfill=True,
+                )
+                return q_s, hits, None
+            except Exception as exc:  # noqa: BLE001
+                return q_s, [], f"[rag:{task.task_id}] 查询 '{q_s}' 检索异常: {exc}"
+
+        if len(valid_queries) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(valid_queries))) as pool:
+                batch_results = list(pool.map(_exec_one, valid_queries))
+        else:
+            batch_results = [_exec_one(spec) for spec in valid_queries]
+
+        for q_str, hits, err in batch_results:
+            if err:
+                errors.append(err)
+            elif hits:
+                query_hits.append((q_str, hits))
+
+        # 执行定向跳章/按页精读请求（P1：弥补 Top-K 碎片遗漏）
+        if pending_reads_raw:
+            req_objs = [RAGSectionReadRequest(**r) for r in pending_reads_raw]
+            allowed_files = list(task.target_file_ids) if task.target_file_ids else None
+            direct_read_hits = execute_section_reads(
+                services.rag,
+                req_objs,
+                allowed_file_ids=allowed_files,
+                max_chunks_per_req=5,
+            )
+            for label, _ in direct_read_hits:
+                executed.append(label)
+
+        # 全局模式安全网：若首轮文档路由过窄导致零命中或相关性极低，自动回退 1 次全库原查询补齐
+        if (
+            hop_count == 1
+            and not task.target_file_ids
+            and routed_file_ids
+        ):
+            best_hop1 = max(
+                (ch.score for _, hs in query_hits for ch in hs),
+                default=0.0,
+            )
+            if not query_hits or best_hop1 < 0.30:
+                try:
+                    fb_hits = services.rag.retrieve(
+                        query=task.query,
+                        file_ids=None,
+                        top_k=rag_cfg.final_top_k,
+                        section_filter=None,
+                        allow_section_backfill=True,
+                    )
+                    if fb_hits:
+                        query_hits.append((f"[global_fallback] {task.query}", fb_hits))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("全库兜底检索异常: %s", exc)
+
+        if not query_hits and not direct_read_hits:
+            update: dict[str, Any] = {
+                "hop_count": hop_count,
+                "pending_queries": [],
+                "pending_section_reads": [],
+                "executed_queries": executed,
+                "collected_evidence": [],
+                "raw_rag_context": "",
+                "source_ref": "rag_error" if errors else "no_rag_chunks",
+            }
+            if errors:
+                update["run_errors"] = errors
+            return update
+
+        # 跨查询 & 跨轮次 RRF 融合去重 + 合并定向精读块 -> 终局精排 + 同页防霸榜
+        pool_limit = max(rag_cfg.final_top_k + 3, 8)
+        final_pairs, _ = merge_and_rerank_pool(
+            services.rag,
+            task.query,
+            query_hits,
+            direct_read_hits,
+            top_k=pool_limit,
+            rrf_k=rag_cfg.rrf_k,
+            preserved_pairs=prev_pairs,
+            max_per_page=2,
+        )
+
+        serialized = [_serialize_evidence_item(ch, src_q) for ch, src_q in final_pairs]
+        rag_context, source_ref = _format_rag_context(serialized)
+
+        update = {
+            "hop_count": hop_count,
+            "pending_queries": [],
+            "pending_section_reads": [],
+            "executed_queries": executed,
+            "collected_evidence": serialized,
+            "raw_rag_context": rag_context,
+            "source_ref": source_ref,
+        }
+        if errors:
+            update["run_errors"] = errors
+        return update
+
+    # ------------------------------------------------------------------
+    # 节点 3：迭代多跳证据自检（发现缺口/新线索时生成第 2 轮追查 Query）
+    # ------------------------------------------------------------------
+    def evaluate_evidence_step(state: RAGResearcherState) -> dict[str, Any]:
+        task = state["task"]
+        hop_count = int(state.get("hop_count", 1))
+        max_hops = int(state.get("max_hops", rag_cfg.max_retrieval_hops))
+        context = state.get("raw_rag_context", "")
+
+        # 已达最大轮数、未开启改写、或首轮无任何证据 -> 直接进入提炼
+        if not rag_cfg.enable_query_rewrite or hop_count >= max_hops or not context:
+            return {"is_sufficient": True, "pending_queries": []}
+
+        # 安全早停快路径：首轮终局精排已高置信命中且非复合/多跳问句 -> 直接跳过多余的第 2 轮自检 LLM
+        evidence_items = state.get("collected_evidence") or []
+        top_score = max((float(item.get("score", 0.0)) for item in evidence_items), default=0.0)
+        if (
+            rag_cfg.enable_hop_early_exit
+            and len(evidence_items) >= 2
+            and top_score >= rag_cfg.hop_early_exit_score
+            and not looks_like_multi_part_query(task.query)
+        ):
+            logger.info(
+                "RAG 首轮高置信早停（top_score=%.3f >= %.2f），跳过第 2 轮自检 LLM",
+                top_score,
+                rag_cfg.hop_early_exit_score,
+            )
+            return {"is_sufficient": True, "pending_queries": []}
+
+        executed = state.get("executed_queries") or []
+        executed_lower = {q.strip().lower() for q in executed}
+        messages = [
+            ("system", RAG_EVIDENCE_EVAL_SYSTEM_PROMPT),
+            (
+                "user",
+                RAG_EVIDENCE_EVAL_USER_TEMPLATE.format(
+                    task_id=task.task_id,
+                    query=task.query,
+                    executed_queries=executed,
+                    section_catalog=state.get("section_catalog_text", ""),
+                    rag_context=context,
+                ),
+            ),
+        ]
+
+        try:
+            check = invoke_structured(services.fast_llm, RAGEvidenceCheckOutput, messages)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("RAG 证据自检失败，直接进入提炼阶段: %s", exc)
+            return {"is_sufficient": True, "pending_queries": []}
+
+        # 若后验反思发现原文仅有原始数字需精确计算，立刻调用 Python 沙箱验算（绝不心算）
+        calc_output = state.get("calculation_result", "")
+        if check.needs_calculation and check.calculation_code:
+            sandbox_stdout = _run_safe_calculation(
+                getattr(services, "sandbox", None),
+                check.calculation_code,
+            )
+            if sandbox_stdout:
+                calc_output = sandbox_stdout
+
+        requires_inference = bool(state.get("requires_inference", False) or check.requires_inference)
+
+        if check.is_sufficient or (not check.followup_queries and not check.section_reads):
+            return {
+                "is_sufficient": True,
+                "missing_aspects": check.missing_aspects,
+                "requires_inference": requires_inference,
+                "calculation_result": calc_output,
+                "pending_queries": [],
+                "pending_section_reads": [],
+            }
+
+        allowed_file_ids = list(task.target_file_ids) if task.target_file_ids else []
+        routed_file_ids = list(state.get("routed_file_ids") or [])
+        followups: list[dict[str, Any]] = []
+        for fq in check.followup_queries[:2]:
+            clean_q = fq.query.strip()
+            if not clean_q or clean_q.lower() in executed_lower:
+                continue
+            scoped_files = (
+                [fid for fid in fq.target_file_ids if fid in allowed_file_ids]
+                if allowed_file_ids and fq.target_file_ids
+                else (fq.target_file_ids or routed_file_ids or allowed_file_ids)
+            )
+            # 第二轮追查强制放开 section_filter=None，确保跨全章与 Supplementary/Appendix 补查不漏证据
+            followups.append(
+                RAGSubQuery(
+                    query=clean_q,
+                    target_file_ids=scoped_files,
+                    section_filter=None,
+                ).model_dump()
+            )
+
+        section_reads: list[dict[str, Any]] = []
+        for sr in check.section_reads[:2]:
+            fid = (sr.file_id or "").strip()
+            if not fid:
+                continue
+            if allowed_file_ids and fid not in allowed_file_ids:
+                continue
+            if sr.section_filter or sr.start_page is not None:
+                section_reads.append(sr.model_dump())
+
+        has_actions = bool(followups or section_reads)
+        return {
+            "is_sufficient": not has_actions,
+            "missing_aspects": check.missing_aspects,
+            "requires_inference": requires_inference,
+            "calculation_result": calc_output,
+            "pending_queries": followups,
+            "pending_section_reads": section_reads,
+        }
+
+    def route_after_eval(state: RAGResearcherState) -> str:
+        """若证据尚不充分且存在新追查 Query 或定向精读请求且未超最大轮数，回环补查；否则进入 Distill。"""
+        if (
+            not state.get("is_sufficient", True)
+            and (state.get("pending_queries") or state.get("pending_section_reads"))
+            and int(state.get("hop_count", 1)) < int(state.get("max_hops", rag_cfg.max_retrieval_hops))
+        ):
+            return "retrieve"
+        return "distill"
+
+    # ------------------------------------------------------------------
+    # 节点 4：强溯源提炼（严格分离 claim 与 evidence_text，代码侧强制校验回填元数据）
+    # ------------------------------------------------------------------
+    def distill_step(state: RAGResearcherState) -> dict[str, Any]:
+        task = state["task"]
+        source_id = f"rag_{task.task_id}"
+        context = state.get("raw_rag_context", "")
+        evidence_items = state.get("collected_evidence") or []
+
+        if not context or not evidence_items:
+            note = EvidenceNote(
+                source_id=source_id,
+                task_id=task.task_id,
+                agent_type="rag",
+                source_ref=state.get("source_ref", "none"),
+                key_findings="私有文档知识库中未检索到直接相关内容。",
+                raw_quotes=[],
+                grounded_claims=[],
+                status="not_found",
+            )
+            return {"research_notes": [note]}
+
+        calc_result = str(state.get("calculation_result") or "").strip()
+        requires_inference = bool(state.get("requires_inference", False))
+        hint_parts: list[str] = []
+        if calc_result:
+            hint_parts.append(f"[Python 沙箱精确验算结果]\n{calc_result}")
+        if requires_inference:
+            hint_parts.append(
+                "[显式推导模式提示] 反思节点已确认召回了目标核心主表或法定章节。"
+                "若原文未直接写出问题中的衍生术语，请将原文表头/结构原样填入 `evidence_text`，"
+                "并在 `derived_reasoning` 中清晰写出基于原文结构的推导步骤。"
+            )
+        analysis_hints = "\n\n".join(hint_parts) if hint_parts else "无"
+
+        messages = [
+            ("system", RAG_RESEARCHER_SYSTEM_PROMPT),
+            (
+                "user",
+                RAG_RESEARCHER_USER_TEMPLATE.format(
+                    task_id=task.task_id,
+                    query=task.query,
+                    section_title=task.section_title,
+                    analysis_hints=analysis_hints,
+                    rag_context=context,
+                ),
+            ),
+        ]
+        distilled = invoke_structured(services.fast_llm, RAGDistillOutput, messages)
+
+        # 建立真实召回切片查表：所有溯源元数据 100% 由代码回填，严禁 LLM 伪造页码、章节或 chunk_id！
+        real_chunk_map: dict[str, dict[str, Any]] = {
+            str(item["chunk_id"]): item for item in evidence_items
+        }
+        grounded_claims: list[GroundedClaim] = []
+        for draft in distilled.claims:
+            cid = draft.chunk_id.strip()
+            real = real_chunk_map.get(cid)
+            if real is None:
+                logger.warning("Distill 输出了不存在的 chunk_id '%s'，已作为幻觉拦截丢弃。", cid)
+                continue
+            claim_txt = draft.claim.strip()
+            ev_txt = draft.evidence_text.strip()
+            if not claim_txt or not ev_txt:
+                continue
+            grounded_claims.append(
+                GroundedClaim(
+                    claim=claim_txt,
+                    evidence_text=ev_txt,
+                    derived_reasoning=draft.derived_reasoning.strip(),
+                    file_id=str(real.get("file_id", "")),
+                    chunk_id=cid,
+                    section_path=str(real.get("section_path", "")),
+                    page_number=real.get("page"),
+                    source_query=str(real.get("source_query", "")),
+                    relevance_score=float(real["score"]) if real.get("score") is not None else None,
+                )
+            )
+
+        # 若防幻觉过滤后没有任何有效证据声明，降级状态为 not_found 防止空口下结论
+        status = distilled.status
+        if not grounded_claims and status == "found":
+            status = "not_found"
+
+        # 同步汇总原始摘录（以及沙箱验算输出）与实际引用到的来源列表
+        raw_quotes = [gc.evidence_text for gc in grounded_claims]
+        if calc_result:
+            raw_quotes.append(f"[Python 沙箱验算]\n{calc_result}")
+        if grounded_claims:
+            cited_refs = []
+            for gc in grounded_claims:
+                fname = real_chunk_map[gc.chunk_id].get("filename", gc.file_id)
+                loc = f"{fname} p.{gc.page_number}" if gc.page_number is not None else fname
+                cited_refs.append(f"{loc} ({gc.section_path})" if gc.section_path else loc)
+            final_source_ref = "; ".join(dict.fromkeys(cited_refs))
+        else:
+            final_source_ref = state.get("source_ref", "internal_docs")
+
+        note = EvidenceNote(
+            source_id=source_id,
+            task_id=task.task_id,
+            agent_type="rag",
+            source_ref=final_source_ref,
+            key_findings=distilled.key_findings,
+            raw_quotes=raw_quotes,
+            grounded_claims=grounded_claims,
+            status=status,
+        )
+        return {"research_notes": [note]}
+
+    graph = StateGraph(RAGResearcherState, output_schema=SpecialistOutputState)
+    graph.add_node("rewrite_queries", rewrite_queries_step)
+    graph.add_node("retrieve", retrieve_step)
+    graph.add_node("evaluate_evidence", evaluate_evidence_step)
+    graph.add_node("distill", distill_step)
+
+    graph.add_edge(START, "rewrite_queries")
+    graph.add_edge("rewrite_queries", "retrieve")
+    graph.add_edge("retrieve", "evaluate_evidence")
+    graph.add_conditional_edges(
+        "evaluate_evidence",
+        route_after_eval,
+        {"retrieve": "retrieve", "distill": "distill"},
+    )
+    graph.add_edge("distill", END)
+    return graph.compile()

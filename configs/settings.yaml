@@ -1,0 +1,126 @@
+workflow:
+  max_revisions: 2           # Critic 最大打回补查轮数（防死循环硬上限）
+  max_code_retries: 3        # Data Analyst 沙箱代码报错最大自愈次数
+  max_verify_retries: 2      # Verifier 审稿打回 Writer 修订的最大轮数
+  enable_clarifier: true     # 是否启用前置需求澄清节点
+  enable_plan_approval: true # 是否启用大纲人工确认 (HITL)
+
+sandbox:
+  mode: "docker"                      # docker (OS 内核级容器隔离) | stub (仅限无 Docker 冒烟)
+  image: "deep-research-sandbox:latest"
+  pool_size: 2                        # Warm Pool 预热容器数（0 表示纯冷启动）
+  timeout_seconds: 30                 # 单次脚本执行超时强杀上限
+  memory_limit: "512m"                # cgroups 内存硬限制
+  cpu_limit: "1.0"                    # cgroups CPU 核数硬限制
+  pids_limit: 64                      # cgroups 进程数上限（防 Fork Bomb）
+  max_output_chars: 4000              # stdout/stderr 截断上限（防上下文爆炸）
+  chart_output_root: "outputs/charts" # 宿主机图表收集目录
+  enable_ast_precheck: true           # 应用层 AST 预检（快速失败，配合内核纵深防御）
+
+search:
+  mode: "tavily"                      # tavily (主用+DDG降级) | ddg (纯免Key) | stub
+  enable_ddg_fallback: true           # Tavily 异常或超额时自动降级到 DuckDuckGo
+  tavily_search_depth: "basic"        # basic (快且省额度，正文由按需深度抓取补足) | advanced
+  max_queries_per_task: 3             # 单轮改写的最多搜索词条数
+  search_max_workers: 4               # 多条子查询并发搜索的最大线程数
+  max_results_per_query: 4            # 每条搜索词拉取的结果数
+  top_k_after_dedup: 6                # RRF融合与去重后保留的最多候选网页数
+  max_results_per_domain: 2           # 单域名最多保留篇数（保证来源视角多样性）
+  max_chars_per_result: 1600          # 单篇网页摘要/未抓取项的最大字符预算
+  max_total_context_chars: 10000      # 传入 distill 节点的总上下文字符上限
+  enable_deep_fetch: true             # 是否对 Top-K 高价值 URL 并发抓取正文全文
+  enable_pdf_fetch: true              # 是否自动解析搜索命中的远程 PDF 报告/论文
+  pdf_max_pages: 25                   # 单份远程 PDF 最多解析页数（控时与防爆）
+  enable_jina_reader_fallback: false  # 本地抓取失败时是否启用 Jina Reader Markdown 降级
+  enable_primary_link_following: true # 是否从二手文章中提取官方/论文/PDF 一手外链并追踪
+  max_primary_links_per_hop: 2        # 每轮最多注入追踪的高价值一手外链数
+  fetch_top_k: 3                      # 每轮最多深度抓取的高价值网页数
+  fetch_timeout_seconds: 12           # 单网页抓取超时（秒）
+  max_fetch_bytes: 2000000            # 单网页最大下载字节上限（2MB，防大文件/内存炸弹）
+  enable_web_rerank: true             # 是否对抓取的长网页启用 BM25 + Rerank 在线片段精选
+  web_chunk_size: 650                 # 网页正文在线切片目标字符数
+  passages_per_page: 2                # 单篇长网页精选的最高相关片段数
+  max_search_hops: 2                  # Web 迭代多跳追查最大轮数（1=单轮，2=最多补搜1轮）
+  enable_credibility_boost: true      # 是否启用权威域名加权与低质站点降权
+  enable_time_decay: true             # 是否启用基于发布日期的指数时间衰减加权
+  time_decay_half_life_days: 180      # 时间衰减半衰期（天）
+  enable_content_dedup: true          # 是否启用转载/一稿多发正文级近重复折叠去重
+  content_dedup_threshold: 0.78       # 正文重叠度/相似度去重阈值
+  enable_vertical_routing: true       # 是否对学术/论文类查询自动并发路由 arXiv 垂直信源
+  enable_exa_search: false            # 配置 EXA_API_KEY 后是否开启 Exa 语义搜索并行融合
+  blocked_domains:                    # 典型低质聚合/登录墙黑名单（可按需扩展）
+    - "pinterest.com"
+    - "quora.com"
+  timeout_seconds: 20
+  max_retries: 2
+
+rag:
+  mode: "hybrid"                      # hybrid (Qdrant + jieba BM25 + RRF + DashScope Rerank) | stub
+  qdrant_path: "data/qdrant"          # Qdrant 本地持久化目录（生产可无缝切分布式 URL）
+  collection_name: "research_docs"
+  chunk_size: 500                     # 兼容旧单层切块的目标字符数
+  chunk_overlap: 80                   # 兼容旧单层切块的重叠字符数
+  parent_chunk_size: 1100             # 父块目标大小（提供完整上下文给 Rerank & LLM 阅读）
+  child_chunk_size: 320               # 子块目标大小（用于 BM25 & 向量精准召回）
+  child_chunk_overlap: 60             # 相邻子块重叠字符数
+  max_table_chunk_size: 1200          # 表格原子块上限（超出才按行切且每块自动补表头）
+  enable_parent_child: true           # 是否开启父子块 Small-to-Big 检索与父块去重
+  enable_contextual_prefix: true      # 是否开启零成本 [文档|章节|页码] 上下文前缀注入
+  enable_section_guides: false        # 是否为超长章节(>=5页)离线生成带缓存的主题-页码导览卡（按需开启）
+  section_guide_min_pages: 5          # 触发章节导览卡的最少页数阈值
+  enable_query_rewrite: true          # 是否开启 RAG 查询改写/多 Query 扩展与迭代多跳追查
+  max_sub_queries: 3                  # 单轮最多生成的扩展查询条数
+  max_retrieval_hops: 2               # RAG 迭代多跳检索最大轮数（1=单轮，2=最多补查1轮）
+  enable_hop_early_exit: true         # 首轮高置信单问句自动早停，跳过多余的第2轮自检LLM调用
+  hop_early_exit_score: 0.90          # 终局精排最高分达到此阈值且非复合多跳问句时触发早停
+  section_min_rerank_score: 0.45      # 章节过滤软降级阈值：最高精排分低于此值时自动全库补齐
+  bm25_top_k: 12                      # BM25 稀疏召回数
+  vector_top_k: 12                    # Qdrant 稠密向量召回数
+  rrf_k: 60                           # RRF 倒数排名融合平滑常数
+  rrf_top_k: 15                       # 融合后送入 Rerank 的候选数
+  final_top_k: 5                      # 精排后最终返回给 RAG Agent 的切片数
+  enable_rerank: true                 # 是否开启阿里云百炼 gte-rerank 精排
+  enable_advanced_pdf_parser: true    # 是否开启结构化 PDF 解析（XY-Cut 双栏 + 表格 + 跨页表头 + 章节追踪）
+  enable_vision_parser: false         # 是否开启百炼 Qwen-VL 识别扫描页与内嵌图表（按需开启以控制成本）
+  vision_max_calls_per_doc: 15        # 单份文档最多调用 VLM 次数（成本防爆上限）
+  skip_page_roles:                    # 默认跳过不入检索库的杂页角色（front_matter 保留但打标）
+    - "cover"
+    - "toc"
+    - "references"
+  parsed_cache_dir: "data/parsed_cache" # 解析结果按文件哈希本地缓存目录
+  timeout_seconds: 30
+
+llm:
+  temperature: 0.2
+  timeout_seconds: 90
+  max_retries: 2
+
+report:
+  language: "zh-CN"
+  require_citations: true
+
+observability:
+  enabled: true                       # 是否启用内置耗时、Token 与成本统计
+  currency: "CNY"                     # 成本估算币种标识（默认人民币）
+  enable_langfuse: false              # 配置 LANGFUSE_PUBLIC_KEY/SECRET_KEY 后是否同时导出外部 Trace
+  model_pricing:                      # 元 / 百万 Token（按 DeepSeek 官方公开价可随时微调）
+    deepseek-chat:
+      input_per_1m: 2.0
+      cache_hit_per_1m: 0.2
+      output_per_1m: 3.0
+    deepseek-reasoner:
+      input_per_1m: 2.0
+      cache_hit_per_1m: 0.2
+      output_per_1m: 3.0
+    default:
+      input_per_1m: 2.0
+      cache_hit_per_1m: 0.2
+      output_per_1m: 3.0
+  tool_pricing:                       # 外部工具/API 预估单价（元）
+    tavily_search: 0.036              # 每次搜索约 $0.005
+    tavily_extract: 0.036             # 每次抓取提取约 $0.005
+    exa_search: 0.036                 # 每次搜索约 $0.005
+    jina_reader: 0.0
+    dashscope_embedding_per_1m: 0.5   # 元 / 百万 Token
+    dashscope_rerank: 0.001           # 元 / 次
+    dashscope_vision: 0.02            # 元 / 次（单页/单图视觉解析粗估）
