@@ -21,6 +21,8 @@ def make_preprocessor_node(services: ServiceContainer):
 
         return {
             "uploaded_files": uploaded_files,
+            "workflow_mode": state.get("workflow_mode") or "general",
+            "domain_id": state.get("domain_id") or "saas_ops",
             "clarified_query": state.get("clarified_query") or state["user_query"],
             "revision_count": state.get("revision_count", 0),
             "max_revisions": state.get("max_revisions", services.settings.workflow.max_revisions),

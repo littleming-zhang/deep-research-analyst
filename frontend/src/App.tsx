@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   ArrowRight,
+  BarChart3,
+  BookOpenCheck,
   BookOpenText,
   ChevronRight,
   Clock3,
@@ -16,14 +18,18 @@ import {
 } from 'lucide-react'
 import { ApiError, api } from './api/client'
 import type {
+  BizPlaybook,
   LibraryFileItem,
   ResumeBody,
   Run,
   RunEvent,
   RunListItem,
   RunOptions,
+  WorkflowMode,
 } from './api/contracts'
 import { useRunEvents } from './api/useRunEvents'
+import { BizOpsLauncher } from './features/bizops/BizOpsLauncher'
+import { MetricDictionaryDrawer } from './features/bizops/MetricDictionaryDrawer'
 import { DeleteFileModal } from './features/files/DeleteFileModal'
 import { FileDropzone } from './features/files/FileDropzone'
 import { FileLibraryPicker } from './features/files/FileLibraryPicker'
@@ -51,6 +57,12 @@ function displayDate(value: string) {
 
 export default function App() {
   const [view, setView] = useState<'workspace' | 'library'>('workspace')
+  const [workspaceMode, setWorkspaceMode] = useState<WorkflowMode>('biz_ops')
+  const [bizPlaybook, setBizPlaybook] = useState<BizPlaybook>('mbr_qbr')
+  const [bizQuarter, setBizQuarter] = useState('2024Q3')
+  const [bizEnableApproval, setBizEnableApproval] = useState(true)
+  const [metricDictOpen, setMetricDictOpen] = useState(false)
+  const [highlightMetricId, setHighlightMetricId] = useState<string | null>(null)
   const [runs, setRuns] = useState<RunListItem[]>([])
   const [libraryFiles, setLibraryFiles] = useState<LibraryFileItem[]>([])
   const [activeRunId, setActiveRunId] = useState<string | null>(
@@ -252,20 +264,30 @@ export default function App() {
     setNotice('')
     try {
       const cleanedOptions: RunOptions = {}
-      if (runOptions.enable_clarifier !== undefined && runOptions.enable_clarifier !== null) {
-        cleanedOptions.enable_clarifier = runOptions.enable_clarifier
-      }
-      if (
-        runOptions.enable_plan_approval !== undefined &&
-        runOptions.enable_plan_approval !== null
-      ) {
-        cleanedOptions.enable_plan_approval = runOptions.enable_plan_approval
-      }
-      if (runOptions.max_revisions !== undefined && runOptions.max_revisions !== null) {
-        cleanedOptions.max_revisions = runOptions.max_revisions
-      }
-      if (runOptions.report_language) {
-        cleanedOptions.report_language = runOptions.report_language
+      if (workspaceMode === 'biz_ops') {
+        cleanedOptions.workflow_mode = 'biz_ops'
+        cleanedOptions.biz_playbook = bizPlaybook
+        cleanedOptions.domain_id = 'saas_ops'
+        cleanedOptions.analysis_quarter = bizQuarter
+        cleanedOptions.enable_plan_approval = bizEnableApproval
+        cleanedOptions.enable_clarifier = false
+      } else {
+        cleanedOptions.workflow_mode = 'general'
+        if (runOptions.enable_clarifier !== undefined && runOptions.enable_clarifier !== null) {
+          cleanedOptions.enable_clarifier = runOptions.enable_clarifier
+        }
+        if (
+          runOptions.enable_plan_approval !== undefined &&
+          runOptions.enable_plan_approval !== null
+        ) {
+          cleanedOptions.enable_plan_approval = runOptions.enable_plan_approval
+        }
+        if (runOptions.max_revisions !== undefined && runOptions.max_revisions !== null) {
+          cleanedOptions.max_revisions = runOptions.max_revisions
+        }
+        if (runOptions.report_language) {
+          cleanedOptions.report_language = runOptions.report_language
+        }
       }
       const optionsPayload = Object.keys(cleanedOptions).length > 0 ? cleanedOptions : undefined
 
@@ -380,16 +402,57 @@ export default function App() {
       <aside className={`sidebar ${sidebarOpen ? 'is-open' : ''}`} aria-label="任务导航">
         <div className="brand">
           <span className="brand-mark">
-            <BookOpenText size={22} strokeWidth={1.8} />
+            {workspaceMode === 'biz_ops' ? (
+              <BarChart3 size={22} strokeWidth={1.8} />
+            ) : (
+              <BookOpenText size={22} strokeWidth={1.8} />
+            )}
           </span>
           <div>
-            <strong>深度研究</strong>
-            <small>Research workspace</small>
+            <strong>{workspaceMode === 'biz_ops' ? '星云经分台' : '深度研究'}</strong>
+            <small>{workspaceMode === 'biz_ops' ? 'Enterprise FP&A' : 'Research workspace'}</small>
           </div>
+        </div>
+        <div className="mode-switcher" role="tablist" aria-label="工作台模式切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceMode === 'biz_ops'}
+            className={workspaceMode === 'biz_ops' ? 'active' : ''}
+            onClick={() => {
+              setWorkspaceMode('biz_ops')
+              if (!activeRunId) setView('workspace')
+            }}
+          >
+            企业经营分析
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceMode === 'general'}
+            className={workspaceMode === 'general' ? 'active' : ''}
+            onClick={() => {
+              setWorkspaceMode('general')
+              if (!activeRunId) setView('workspace')
+            }}
+          >
+            通用深度调研
+          </button>
         </div>
         <div className="sidebar-actions">
           <button className="new-run-button" onClick={() => selectRun(null)}>
-            <Plus size={18} /> 新建研究
+            <Plus size={18} /> {workspaceMode === 'biz_ops' ? '新建经营分析' : '新建研究'}
+          </button>
+          <button
+            type="button"
+            className="library-nav-button"
+            onClick={() => {
+              setHighlightMetricId(null)
+              setMetricDictOpen(true)
+            }}
+          >
+            <BookOpenCheck size={17} /> 指标口径字典
+            <span>18</span>
           </button>
           <button
             className={`library-nav-button ${view === 'library' ? 'active' : ''}`}
@@ -430,6 +493,7 @@ export default function App() {
                       <span className="run-nav-title">{run.query}</span>
                       <span className="run-nav-meta">
                         <span className={`nav-dot nav-dot-${run.status}`} />
+                        {run.options?.workflow_mode === 'biz_ops' ? '经分 · ' : ''}
                         {statusLabels[run.status]}
                         <span>{displayDate(run.created_at)}</span>
                       </span>
@@ -475,10 +539,16 @@ export default function App() {
             <Menu size={21} />
           </button>
           <div className="breadcrumbs">
-            <span>工作台</span>
+            <span>{workspaceMode === 'biz_ops' ? '企业经营分析工作台' : '通用研究工作台'}</span>
             <ChevronRight size={15} />
             <strong>
-              {view === 'library' ? '资料库' : showComposer ? '新建研究' : '研究详情'}
+              {view === 'library'
+                ? '资料库'
+                : showComposer
+                  ? workspaceMode === 'biz_ops'
+                    ? '新建经营分析'
+                    : '新建研究'
+                  : '分析详情'}
             </strong>
           </div>
           <div className="topbar-right">
@@ -501,6 +571,36 @@ export default function App() {
             onDelete={(file) => void requestDeleteLibraryFile(file)}
             onStartWithFiles={(fileIds) => selectRun(null, fileIds)}
           />
+        ) : showComposer && workspaceMode === 'biz_ops' ? (
+          <main className="composer-page biz-composer-page">
+            <BizOpsLauncher
+              query={query}
+              playbook={bizPlaybook}
+              quarter={bizQuarter}
+              enablePlanApproval={bizEnableApproval}
+              files={files}
+              libraryFiles={libraryFiles}
+              selectedLibraryIds={selectedLibraryIds}
+              busy={busy}
+              onQueryChange={setQuery}
+              onPlaybookChange={setBizPlaybook}
+              onQuarterChange={setBizQuarter}
+              onEnablePlanApprovalChange={setBizEnableApproval}
+              onFilesChange={setFiles}
+              onToggleLibraryFile={toggleLibrarySelection}
+              onDeleteLibraryFile={(file) => void requestDeleteLibraryFile(file)}
+              onOpenLibrary={openLibrary}
+              onDemoPackLoaded={async (fileIds) => {
+                await refreshLibrary()
+                setSelectedLibraryIds(fileIds)
+              }}
+              onOpenMetricDict={() => {
+                setHighlightMetricId(null)
+                setMetricDictOpen(true)
+              }}
+              onStart={startResearch}
+            />
+          </main>
         ) : showComposer ? (
           <main className="composer-page">
             <div className="composer-intro">
@@ -701,11 +801,21 @@ export default function App() {
             onCancel={cancelRun}
             onRetry={retryRun}
             onDelete={deleteRun}
+            onInspectMetric={(metricId) => {
+              setHighlightMetricId(metricId)
+              setMetricDictOpen(true)
+            }}
+            onReportUpdated={(nextMarkdown) => setReport(nextMarkdown)}
           />
         ) : (
           <div className="loading-page">正在打开研究记录…</div>
         )}
       </div>
+      <MetricDictionaryDrawer
+        open={metricDictOpen}
+        highlightMetricId={highlightMetricId}
+        onClose={() => setMetricDictOpen(false)}
+      />
       {pendingDelete && (
         <DeleteFileModal
           file={pendingDelete.file}

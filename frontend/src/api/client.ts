@@ -1,13 +1,25 @@
 import type {
+  ApplyPatchesResponse,
+  DataAuditReport,
   DeleteFileResult,
+  DemoPackResponse,
   FileItem,
   FileReferenceSummary,
   LibraryFileItem,
+  MetricDictionary,
+  PptDeckPreview,
+  PptSkill,
+  PptTemplateMeta,
   ResumeBody,
   Run,
   RunListItem,
   RunMetrics,
   RunOptions,
+  SectionDrilldownResponse,
+  SelectionAnchor,
+  SelectionChatResponse,
+  SurgicalPatch,
+  WhatIfResponse,
 } from './contracts'
 
 export class ApiError extends Error {
@@ -119,5 +131,113 @@ export const api = {
       `/files/${encodeURIComponent(fileId)}${force ? '?force=true' : ''}`,
       { method: 'DELETE' },
     ),
-  exportUrl: (id: string, format: 'pdf' | 'markdown') => `/api/runs/${id}/export/${format}`,
+  exportUrl: (id: string, format: 'pdf' | 'markdown' | 'docx' | 'excel' | 'pptx') =>
+    `/api/runs/${id}/export/${format}`,
+  listPptSkills: () =>
+    request<{ skills: PptSkill[]; templates: PptTemplateMeta[] }>('/ppt/skills'),
+  uploadPptTemplate: (file: File, name = '') => {
+    const body = new FormData()
+    body.append('file', file)
+    if (name.trim()) body.append('name', name.trim())
+    return request<PptTemplateMeta>('/ppt/templates', { method: 'POST', body })
+  },
+  deletePptTemplate: (templateId: string) =>
+    request<{ deleted: boolean; template_id: string }>(
+      `/ppt/templates/${encodeURIComponent(templateId)}`,
+      { method: 'DELETE' },
+    ),
+  previewPpt: (
+    runId: string,
+    payload: {
+      skill_id: string
+      custom_prompt?: string
+      slide_count?: number | null
+    },
+  ) => request<PptDeckPreview>(`/runs/${runId}/ppt/preview`, json(payload)),
+  exportPptx: async (
+    runId: string,
+    payload: {
+      skill_id: string
+      custom_prompt?: string
+      template_id?: string | null
+      slide_count?: number | null
+      deck_override?: PptDeckPreview | null
+    },
+  ): Promise<Blob> => {
+    const response = await fetch(`/api/runs/${runId}/export/pptx`, json(payload))
+    if (!response.ok) {
+      let msg = `导出 PPT 失败（${response.status}）`
+      try {
+        const err = await response.json()
+        if (typeof err.detail === 'string') msg = err.detail
+      } catch {
+        /* ignore */
+      }
+      throw new ApiError(msg, response.status)
+    }
+    return response.blob()
+  },
+  selectionChat: (
+    runId: string,
+    payload: {
+      selections: SelectionAnchor[]
+      instruction: string
+      mode?: 'auto' | 'ask' | 'edit'
+      offline_note?: string
+      allow_web_search?: boolean
+      history?: { role: 'user' | 'assistant'; content: string }[]
+    },
+  ) => request<SelectionChatResponse>(`/runs/${runId}/selection-chat`, json(payload)),
+  applyPatches: (runId: string, patches: SurgicalPatch[]) =>
+    request<ApplyPatchesResponse>(
+      `/runs/${runId}/apply-patches`,
+      json({
+        patches: patches.map((p) => ({
+          patch_id: p.patch_id,
+          selection_id: p.selection_id,
+          section_title: p.section_title,
+          original_text: p.original_text,
+          replacement_text: p.replacement_text,
+          context_before: p.context_before,
+          context_after: p.context_after,
+        })),
+      }),
+    ),
+  undoReport: (runId: string) =>
+    request<{ updated_report_markdown: string; undo_depth: number }>(
+      `/runs/${runId}/undo-report`,
+      { method: 'POST' },
+    ),
+  getMetricDictionary: (domainId = 'saas_ops') =>
+    request<MetricDictionary>(`/domain/metrics?domain_id=${encodeURIComponent(domainId)}`),
+  loadDemoPack: (sourceMode: 'sqlite' | 'csv' = 'sqlite', domainId = 'saas_ops') =>
+    request<DemoPackResponse>(
+      '/domain/load-demo-pack',
+      json({ domain_id: domainId, source_mode: sourceMode, include_docs: true }),
+    ),
+  auditPreview: (fileIds: string[], domainId = 'saas_ops') =>
+    request<DataAuditReport>(
+      '/domain/audit-preview',
+      json({ domain_id: domainId, file_ids: fileIds }),
+    ),
+  simulateWhatIf: (
+    runId: string,
+    params: {
+      outsource_region: string
+      target_outsource_ratio: number
+      retain_ka_count: number
+      discount_region: string
+      target_discount_rate: number
+    },
+  ) => request<WhatIfResponse>(`/runs/${runId}/what-if`, json(params)),
+  sectionDrilldown: (
+    runId: string,
+    payload: {
+      section_title: string
+      section_content: string
+      question: string
+      offline_note?: string
+      rewrite_section?: boolean
+    },
+  ) => request<SectionDrilldownResponse>(`/runs/${runId}/drilldown`, json(payload)),
 }

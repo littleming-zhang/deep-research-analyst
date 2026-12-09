@@ -36,6 +36,24 @@ def build_task_sends(state: ResearchState) -> list[Send]:
     return sends
 
 
+def route_after_preprocessor(
+    state: ResearchState,
+) -> Literal["biz_stage1", "clarifier"]:
+    """Route biz_ops runs through deterministic Stage 1 before planning; general runs to clarifier."""
+    if state.get("workflow_mode") == "biz_ops":
+        return "biz_stage1"
+    return "clarifier"
+
+
+def route_after_biz_stage1(
+    state: ResearchState,
+) -> Literal["clarifier", "planner"]:
+    """Skip clarifier by default for structured biz_ops playbooks unless explicitly enabled."""
+    if state.get("enable_clarifier") is True:
+        return "clarifier"
+    return "planner"
+
+
 def route_after_clarifier(
     state: ResearchState,
 ) -> Literal["clarification_hitl", "planner"]:

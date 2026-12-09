@@ -31,7 +31,7 @@ class RunRepository:
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, query TEXT NOT NULL, status TEXT NOT NULL,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT,
-                    metrics_json TEXT, options_json TEXT
+                    metrics_json TEXT, options_json TEXT, report_override TEXT
                 );
                 CREATE TABLE IF NOT EXISTS files (
                     file_id TEXT PRIMARY KEY,
@@ -50,12 +50,21 @@ class RunRepository:
                     FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
                     FOREIGN KEY (file_id) REFERENCES files(file_id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS report_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    markdown TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+                );
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)").fetchall()}
             if "metrics_json" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN metrics_json TEXT")
             if "options_json" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN options_json TEXT")
+            if "report_override" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN report_override TEXT")
             self._migrate_legacy_uploads(db)
 
     def _migrate_legacy_uploads(self, db: sqlite3.Connection) -> None:
@@ -144,10 +153,61 @@ class RunRepository:
     def list(self) -> list[dict]:
         with self._connect() as db:
             rows = db.execute(
-                "SELECT id, query, status, created_at, updated_at, error "
+                "SELECT id, query, status, created_at, updated_at, error, options_json "
                 "FROM runs ORDER BY created_at DESC LIMIT 100"
             ).fetchall()
-        return [dict(row) for row in rows]
+        items: list[dict] = []
+        for row in rows:
+            data = dict(row)
+            data["options"] = self._parse_options(data.pop("options_json", None))
+            items.append(data)
+        return items
+
+    def get_report_override(self, run_id: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute("SELECT report_override FROM runs WHERE id=?", (run_id,)).fetchone()
+        if not row or not row["report_override"]:
+            return None
+        return str(row["report_override"])
+
+    def save_report_override(self, run_id: str, markdown: str) -> None:
+        with self._connect() as db:
+            db.execute(
+                "UPDATE runs SET report_override=?, updated_at=? WHERE id=?",
+                (markdown, _now(), run_id),
+            )
+
+    def push_report_history(self, run_id: str, previous_markdown: str) -> int:
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO report_history (run_id, markdown, created_at) VALUES (?, ?, ?)",
+                (run_id, previous_markdown, _now()),
+            )
+            row = db.execute(
+                "SELECT COUNT(*) AS cnt FROM report_history WHERE run_id=?", (run_id,)
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def pop_report_history(self, run_id: str) -> tuple[str | None, int]:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT id, markdown FROM report_history WHERE run_id=? ORDER BY id DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                return None, 0
+            db.execute("DELETE FROM report_history WHERE id=?", (row["id"],))
+            cnt_row = db.execute(
+                "SELECT COUNT(*) AS cnt FROM report_history WHERE run_id=?", (run_id,)
+            ).fetchone()
+        return str(row["markdown"]), (int(cnt_row["cnt"]) if cnt_row else 0)
+
+    def report_history_count(self, run_id: str) -> int:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS cnt FROM report_history WHERE run_id=?", (run_id,)
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
 
     def get_metrics(self, run_id: str) -> dict | None:
         with self._connect() as db:

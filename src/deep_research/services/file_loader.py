@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import re
+import sqlite3
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -163,7 +164,40 @@ def _detect_file_type(path: Path) -> FileType:
         return "csv"
     if suffix in {".xlsx", ".xls"}:
         return "excel"
+    if suffix in {".db", ".sqlite", ".sqlite3"}:
+        return "sqlite"
     return "text"
+
+
+def _preview_sqlite(path: Path) -> str:
+    try:
+        uri = f"file:{path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            conn.execute("PRAGMA query_only = ON;")
+            tables = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            views = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name"
+                ).fetchall()
+            ]
+            counts = []
+            for t in tables[:12]:
+                (cnt,) = conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()
+                counts.append(f"{t}({cnt}行)")
+        finally:
+            conn.close()
+        view_str = f" | Views: [{', '.join(views)}]" if views else ""
+        return f"Read-Only SQLite DB | Tables: [{', '.join(counts)}]{view_str}"
+    except Exception:  # noqa: BLE001
+        size_kb = path.stat().st_size / 1024
+        return f"SQLite DB ({size_kb:.1f} KB)"
 
 
 def _preview_csv(path: Path, max_rows: int = 3) -> str:
@@ -211,9 +245,9 @@ def inspect_uploaded_files(file_paths: list[str]) -> list[FileMeta]:
         path = Path(raw_path)
         file_type = _detect_file_type(path)
 
-        if file_type in {"csv", "excel"}:
+        if file_type in {"csv", "excel", "sqlite"}:
             csv_idx += 1
-            file_id = f"csv_{csv_idx}"
+            file_id = f"db_{csv_idx}" if file_type == "sqlite" else f"csv_{csv_idx}"
         else:
             doc_idx += 1
             file_id = f"doc_{doc_idx}"
@@ -224,6 +258,8 @@ def inspect_uploaded_files(file_paths: list[str]) -> list[FileMeta]:
             preview = _preview_csv(path)
         elif file_type == "excel":
             preview = _preview_excel(path)
+        elif file_type == "sqlite":
+            preview = _preview_sqlite(path)
         elif file_type == "pdf":
             preview = _preview_pdf(path)
         elif file_type in {"markdown", "text"}:

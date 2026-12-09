@@ -19,6 +19,9 @@ SUFFIX_TYPES = {
     ".csv": "csv",
     ".xlsx": "excel",
     ".xls": "excel",
+    ".db": "sqlite",
+    ".sqlite": "sqlite",
+    ".sqlite3": "sqlite",
 }
 MAX_FILE_BYTES = 50 * 1024 * 1024
 
@@ -33,7 +36,7 @@ class UploadStore:
         original = Path(filename).name
         suffix = Path(original).suffix.lower()
         if suffix not in SUFFIX_TYPES:
-            raise ValueError("仅支持 PDF、Markdown、TXT、CSV、XLSX 和 XLS 文件")
+            raise ValueError("仅支持 PDF、Markdown、TXT、CSV、XLSX、XLS 和 SQLite (.db) 文件")
         safe_name = re.sub(r"[^\w.\- ]", "_", original, flags=re.UNICODE).strip(". ")
         if not safe_name:
             raise ValueError("文件名无效")
@@ -51,7 +54,7 @@ class UploadStore:
                     if size > MAX_FILE_BYTES:
                         raise ValueError("单个文件不能超过 50 MB")
                     if not head:
-                        head = chunk[:8]
+                        head = chunk[:16]
                     hasher.update(chunk)
                     target.write(chunk)
             if size == 0:
@@ -62,9 +65,16 @@ class UploadStore:
                 raise ValueError("文件内容不是有效的 XLSX")
             if suffix == ".xls" and not head.startswith(bytes.fromhex("D0CF11E0")):
                 raise ValueError("文件内容不是有效的 XLS")
+            if suffix in {".db", ".sqlite", ".sqlite3"} and not head.startswith(b"SQLite format 3\x00"):
+                raise ValueError("文件内容不是有效的 SQLite 数据库")
 
             content_hash = hasher.hexdigest()[:16]
-            prefix = "csv" if suffix in {".csv", ".xlsx", ".xls"} else "doc"
+            if suffix in {".db", ".sqlite", ".sqlite3"}:
+                prefix = "db"
+            elif suffix in {".csv", ".xlsx", ".xls"}:
+                prefix = "csv"
+            else:
+                prefix = "doc"
             file_id = f"{prefix}_{content_hash[:12]}"
             final_path = folder / f"{file_id}{suffix}"
             if final_path.exists() and final_path.stat().st_size == size:

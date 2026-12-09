@@ -15,6 +15,7 @@ import type { EvidenceNote } from '../../api/contracts'
 type Props = {
   notes: EvidenceNote[]
   selectedSourceId: string | null
+  highlightedClaimId?: string | null
   open: boolean
   onSelect: (sourceId: string | null) => void
   onClose: () => void
@@ -41,9 +42,27 @@ function extractUrls(text: string): string[] {
   return matches ? [...new Set(matches)] : []
 }
 
-export function EvidenceDrawer({ notes, selectedSourceId, open, onSelect, onClose }: Props) {
+export function EvidenceDrawer({
+  notes,
+  selectedSourceId,
+  highlightedClaimId = null,
+  open,
+  onSelect,
+  onClose,
+}: Props) {
   const [filter, setFilter] = useState<'all' | EvidenceNote['agent_type']>('all')
   const [copiedId, setCopiedId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open || !highlightedClaimId) return
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(`claim-card-${highlightedClaimId}`)
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [open, highlightedClaimId])
 
   useEffect(() => {
     if (!open) return
@@ -193,8 +212,21 @@ export function EvidenceDrawer({ notes, selectedSourceId, open, onSelect, onClos
                     <div className="evidence-section">
                       <h3>逐条溯源声明（{note.grounded_claims.length}）</h3>
                       <div className="evidence-claim-list">
-                        {note.grounded_claims.map((item, idx) => (
-                          <div key={idx} className="evidence-claim-item">
+                        {note.grounded_claims.map((item, idx) => {
+                          const cid = item.claim_id || `${note.source_id}_c${idx + 1}`
+                          const isHighlighted = highlightedClaimId === cid
+                          return (
+                          <div
+                            key={cid}
+                            id={`claim-card-${cid}`}
+                            className={`evidence-claim-item ${isHighlighted ? 'is-highlighted' : ''}`}
+                          >
+                            <div className="evidence-claim-head">
+                              <span className="evidence-claim-id-tag">[{cid}]</span>
+                              {isHighlighted && (
+                                <span className="evidence-claim-focus-pill">当前定位片段</span>
+                              )}
+                            </div>
                             <p className="evidence-claim-text">{item.claim}</p>
                             {item.evidence_text && (
                               <blockquote className="evidence-quote">
@@ -225,7 +257,8 @@ export function EvidenceDrawer({ notes, selectedSourceId, open, onSelect, onClos
                               )}
                             </div>
                           </div>
-                        ))}
+                          )
+                        })}
                       </div>
                     </div>
                   )}

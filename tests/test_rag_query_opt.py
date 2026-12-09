@@ -11,6 +11,8 @@ from deep_research.core.config import AppSettings
 from deep_research.core.schemas import (
     FileMeta,
     RAGClaimDraft,
+    RAGClaimReview,
+    RAGClaimVerificationOutput,
     RAGDistillOutput,
     RAGEvidenceCheckOutput,
     RAGQueryRewriteOutput,
@@ -246,6 +248,12 @@ class _MultiHopScriptedLLM:
                         status="found",
                     )
 
+                if schema is RAGClaimVerificationOutput:
+                    assert "86.7% success rate" in user_msg
+                    return RAGClaimVerificationOutput(
+                        reviews=[RAGClaimReview(claim_index=0, verdict="supported")]
+                    )
+
                 raise AssertionError(f"Unexpected schema: {schema}")
 
         return _Runner()
@@ -313,7 +321,7 @@ def test_rag_researcher_iterative_multihop_and_grounded_distill(tmp_path: Path) 
     notes = result["research_notes"]
     assert len(notes) == 1
     note = notes[0]
-    assert note.status == "found"
+    assert note.status == "partial"  # 伪造声明被丢弃，任务只剩部分已核实结论
 
     # 伪造 chunk_id 已被拦截丢弃，只保留真实可溯源的 1 条 GroundedClaim
     assert len(note.grounded_claims) == 1
@@ -327,3 +335,143 @@ def test_rag_researcher_iterative_multihop_and_grounded_distill(tmp_path: Path) 
     assert gc.page_number == 1
     assert "Unitree G1" in gc.source_query
     assert gc.relevance_score is not None
+
+
+def test_rag_rewrite_receives_all_ten_documents_without_three_doc_truncation(tmp_path: Path) -> None:
+    """验证上传 10 份文档时，查询改写与检索基于全部 10 份文档的名录和章节，绝不前置截断为 3 份。"""
+    file_metas: list[FileMeta] = []
+    for idx in range(1, 11):
+        p = tmp_path / f"report_{idx:02d}.md"
+        p.write_text(
+            f"# Company {idx:02d} Annual Report\n\n"
+            f"Company {idx:02d} overview.\n\n"
+            f"## Key Metric {idx:02d}\n\n"
+            f"Company {idx:02d} special metric value is {idx * 10}%.\n",
+            encoding="utf-8",
+        )
+        file_metas.append(
+            FileMeta(
+                file_id=f"doc_{idx:02d}",
+                filename=f"report_{idx:02d}.md",
+                file_type="markdown",
+                file_path=str(p),
+            )
+        )
+
+    rag = HybridRAGService(
+        qdrant_client=QdrantClient(":memory:"),
+        doc_parser=DocumentParser(cache_dir=None),
+    )
+    rag.index_files(file_metas)
+
+    # 记录每次 rag.retrieve 实际传入的 file_ids，验证每条子查询都检索全部 10 份文档
+    captured_retrieve_file_ids: list[list[str] | None] = []
+    orig_retrieve = rag.retrieve
+
+    def _spy_retrieve(*args: Any, **kwargs: Any) -> list[RetrievedChunk]:
+        captured_retrieve_file_ids.append(kwargs.get("file_ids"))
+        return orig_retrieve(*args, **kwargs)
+
+    rag.retrieve = _spy_retrieve  # type: ignore[method-assign]
+
+    captured_rewrite_prompt: list[str] = []
+
+    class _FullCatalogCheckLLM:
+        def invoke(self, messages: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def with_structured_output(self, schema: type[Any], **kwargs: Any) -> Any:
+            class _Runner:
+                def invoke(self, messages: Any) -> Any:
+                    user_msg = messages[-1][1]
+                    if schema is RAGQueryRewriteOutput:
+                        captured_rewrite_prompt.append(user_msg)
+                        # 即使模型误填了 ["doc_01"]，代码也必须忽略该收缩，仍对全部 10 份文档执行检索
+                        return RAGQueryRewriteOutput(
+                            sub_queries=[
+                                RAGSubQuery(
+                                    query="Company 10 special metric value",
+                                    target_file_ids=["doc_01"],
+                                    section_filter=None,
+                                )
+                            ],
+                            reasoning="验证每条子查询均覆盖全部 10 份文档",
+                        )
+                    if schema is RAGEvidenceCheckOutput:
+                        return RAGEvidenceCheckOutput(is_sufficient=True)
+                    if schema is RAGDistillOutput:
+                        import re
+
+                        real_ids = re.findall(r"\[chunk_id=([^\s|\]]+)", user_msg)
+                        target_cid = real_ids[0]
+                        for block in user_msg.split("[chunk_id=")[1:]:
+                            cid = block.split(" ")[0].strip()
+                            if "100%" in block:
+                                target_cid = cid
+                                break
+                        return RAGDistillOutput(
+                            claims=[
+                                RAGClaimDraft(
+                                    claim="Company 10 的指标为 100%。",
+                                    evidence_text="Company 10 special metric value is 100%.",
+                                    chunk_id=target_cid,
+                                )
+                            ],
+                            key_findings="Company 10 的指标为 100%。",
+                            status="found",
+                        )
+                    if schema is RAGClaimVerificationOutput:
+                        return RAGClaimVerificationOutput(
+                            reviews=[RAGClaimReview(claim_index=0, verdict="supported")]
+                        )
+                    raise AssertionError(f"Unexpected schema (no pre-routing LLM expected): {schema}")
+
+            return _Runner()
+
+    settings = AppSettings()
+    settings.rag.enable_query_rewrite = True
+    settings.rag.max_retrieval_hops = 1
+    settings.rag.final_top_k = 5
+
+    llm = _FullCatalogCheckLLM()
+    services = ServiceContainer(
+        settings=settings,
+        strong_llm=llm,  # type: ignore[arg-type]
+        fast_llm=llm,    # type: ignore[arg-type]
+        search=StubSearchService(),
+        rag=rag,
+        sandbox=StubCodeSandboxService(),
+    )
+
+    all_ids = [fm.file_id for fm in file_metas]
+    subgraph = build_rag_researcher_subgraph(services)
+    result = subgraph.invoke(
+        {
+            "task": SubTask(
+                task_id="T_10DOCS",
+                section_title="多文档综合",
+                query="汇总全部 10 份报告，重点查 Company 10 的指标是多少？",
+                agent_type="rag",
+                target_file_ids=all_ids,
+            )
+        }
+    )
+
+    assert len(captured_rewrite_prompt) == 1
+    prompt_text = captured_rewrite_prompt[0]
+    # 全部 10 份文档的 ID、文件名和章节信息都必须完整呈现给改写模型
+    for idx in range(1, 11):
+        assert f"doc_{idx:02d}" in prompt_text
+        assert f"report_{idx:02d}.md" in prompt_text
+        assert f"Key Metric {idx:02d}" in prompt_text
+
+    # 每一次实际检索都必须覆盖全部 10 份文档，不允许任何子查询被裁剪为单文件子集
+    assert captured_retrieve_file_ids
+    for fids in captured_retrieve_file_ids:
+        assert fids == all_ids
+
+    # 且第 10 份文档的证据能够被正常召回并提炼
+    notes = result["research_notes"]
+    assert len(notes) == 1
+    assert notes[0].status == "found"
+    assert any(gc.file_id == "doc_10" and "100%" in gc.evidence_text for gc in notes[0].grounded_claims)

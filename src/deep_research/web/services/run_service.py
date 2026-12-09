@@ -143,16 +143,25 @@ class RunService:
         if row["status"] != "draft":
             state = self.runner.snapshot(run_id)
             values = state.values
+            report_override = self.repository.get_report_override(run_id)
+            outline_sections = [
+                sec.model_dump() if hasattr(sec, "model_dump") else sec
+                for sec in values.get("outline_sections", [])
+            ]
             result.update(
                 {
                     "interrupt": self.runner.interrupt_payload(state),
                     "report_outline": values.get("report_outline", []),
+                    "outline_sections": outline_sections,
                     "plan_tasks": [task.model_dump() for task in values.get("plan_tasks", [])],
                     "research_notes": [
                         note.model_dump() for note in values.get("research_notes", [])
                     ],
-                    "report": values.get("final_report", ""),
+                    "report": report_override or values.get("final_report", ""),
                     "citation_errors": values.get("citation_errors", []),
+                    "verification_findings": values.get("verification_findings", []),
+                    "ops_snapshot": values.get("ops_snapshot"),
+                    "bp_offline_notes": values.get("bp_offline_notes") or "",
                 }
             )
         else:
@@ -160,10 +169,14 @@ class RunService:
                 {
                     "interrupt": None,
                     "report_outline": [],
+                    "outline_sections": [],
                     "plan_tasks": [],
                     "research_notes": [],
                     "report": "",
                     "citation_errors": [],
+                    "verification_findings": [],
+                    "ops_snapshot": None,
+                    "bp_offline_notes": "",
                 }
             )
         return result
@@ -399,7 +412,16 @@ class RunService:
                 "raw_file_paths": [file.file_path for file in files],
                 "uploaded_files": files,
             }
-            for key in ("enable_clarifier", "enable_plan_approval", "max_revisions", "report_language"):
+            for key in (
+                "enable_clarifier",
+                "enable_plan_approval",
+                "max_revisions",
+                "report_language",
+                "workflow_mode",
+                "biz_playbook",
+                "domain_id",
+                "analysis_quarter",
+            ):
                 if options.get(key) is not None:
                     initial_state[key] = options[key]
             self._cancelled_runs.discard(run_id)
@@ -422,7 +444,11 @@ class RunService:
                 request.kind == "plan_approval"
                 and isinstance(value, dict)
                 and value["approved"]
-                and (value.get("report_outline") is not None or value.get("plan_tasks") is not None)
+                and (
+                    value.get("outline_sections") is not None
+                    or value.get("report_outline") is not None
+                    or value.get("plan_tasks") is not None
+                )
             ):
                 validate_edited_plan(self.runner.snapshot(run_id).values, value)
             self._cancelled_runs.discard(run_id)

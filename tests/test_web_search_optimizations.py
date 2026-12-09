@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from datetime import date
@@ -21,6 +22,8 @@ from deep_research.core.config import AppSettings
 from deep_research.core.schemas import (
     SubTask,
     WebClaimDraft,
+    WebClaimReview,
+    WebClaimVerificationOutput,
     WebDistillOutput,
     WebEvidenceCheckOutput,
     WebQueryPlanOutput,
@@ -445,16 +448,29 @@ def test_web_researcher_runs_queries_concurrently_and_follows_primary_links() ->
                             )
                         return WebEvidenceCheckOutput(is_sufficient=True)
                     if schema is WebDistillOutput:
+                        user_msg = messages[-1][1]
+                        official_match = re.search(
+                            r"\[doc_id=(W\d+)[^\n]*域名=ir\.example\.com", user_msg
+                        )
+                        assert official_match is not None
                         return WebDistillOutput(
                             key_findings="Verified throughput is 5120 tok/s.",
                             claims=[
                                 WebClaimDraft(
-                                    doc_id="W1",
+                                    doc_id=official_match.group(1),
                                     claim="Verified throughput is 5120 tok/s.",
                                     evidence_text="verified throughput is 5120 tok/s",
                                 )
                             ],
                             status="found",
+                        )
+                    if schema is WebClaimVerificationOutput:
+                        return WebClaimVerificationOutput(
+                            reviews=[
+                                WebClaimReview(
+                                    claim_index=0, verdict="supported", source_role="primary"
+                                )
+                            ]
                         )
                     raise AssertionError(f"Unexpected schema {schema}")
 

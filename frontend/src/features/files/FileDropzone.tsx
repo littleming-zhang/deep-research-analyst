@@ -1,9 +1,9 @@
 import { useRef, useState } from 'react'
 import { FileSpreadsheet, FileText, UploadCloud, X } from 'lucide-react'
 
-type Props = { files: File[]; onChange: (files: File[]) => void }
+type Props = { files: File[]; disabled?: boolean; onChange: (files: File[]) => void }
 
-export function FileDropzone({ files, onChange }: Props) {
+export function FileDropzone({ files, disabled = false, onChange }: Props) {
   const input = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
   const [error, setError] = useState('')
@@ -12,8 +12,8 @@ export function FileDropzone({ files, onChange }: Props) {
     const next = [...files]
     setError('')
     for (const file of Array.from(incoming)) {
-      if (!/\.(pdf|md|markdown|txt|csv|xlsx|xls)$/i.test(file.name)) {
-        setError(`不支持 ${file.name}；请选择 PDF、Markdown、TXT、CSV 或 Excel 文件。`)
+      if (!/\.(pdf|md|markdown|txt|csv|xlsx|xls|db|sqlite|sqlite3)$/i.test(file.name)) {
+        setError(`不支持 ${file.name}；请选择 PDF、Markdown、TXT、CSV、Excel 或 SQLite (.db) 文件。`)
         continue
       }
       if (file.size > 50 * 1024 * 1024) {
@@ -32,9 +32,10 @@ export function FileDropzone({ files, onChange }: Props) {
         ref={input}
         type="file"
         multiple
-        accept=".pdf,.md,.markdown,.txt,.csv,.xlsx,.xls"
+        accept=".pdf,.md,.markdown,.txt,.csv,.xlsx,.xls,.db,.sqlite,.sqlite3"
         className="visually-hidden"
-        aria-label="选择 PDF、Markdown、TXT、CSV 或 Excel 文件"
+        aria-label="选择 PDF、Markdown、TXT、CSV、Excel 或 SQLite (.db) 文件"
+        disabled={disabled}
         onChange={(event) => {
           if (event.target.files) add(event.target.files)
           event.target.value = ''
@@ -58,11 +59,12 @@ export function FileDropzone({ files, onChange }: Props) {
         </div>
         <div>
           <strong>把资料放进来</strong>
-          <span>支持 PDF、Markdown、TXT、CSV、Excel，单个文件不超过 50 MB</span>
+          <span>支持 PDF、Markdown、TXT、CSV、Excel、SQLite (.db)，单文件不超过 50 MB</span>
         </div>
         <button
           type="button"
           className="button button-subtle"
+          disabled={disabled}
           onClick={() => input.current?.click()}
         >
           选择文件

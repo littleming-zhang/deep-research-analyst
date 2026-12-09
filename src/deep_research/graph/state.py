@@ -5,7 +5,15 @@ from __future__ import annotations
 import operator
 from typing import Annotated, Any, TypedDict
 
-from deep_research.core.schemas import CriticReview, EvidenceNote, FileMeta, SubTask
+from deep_research.core.schemas import (
+    BizPlaybook,
+    CriticReview,
+    EvidenceNote,
+    FileMeta,
+    OutlineSection,
+    SubTask,
+    WorkflowMode,
+)
 
 
 class ResearchState(TypedDict, total=False):
@@ -20,6 +28,15 @@ class ResearchState(TypedDict, total=False):
     enable_plan_approval: bool | None
     report_language: str | None
 
+    # 1b. Vertical Enterprise Operations Analysis (biz_ops) context
+    workflow_mode: WorkflowMode
+    biz_playbook: BizPlaybook | None
+    domain_id: str
+    analysis_quarter: str | None
+    ops_snapshot: dict[str, Any] | None
+    bp_offline_notes: str | None
+    unexplained_anomaly_ids: list[str]
+
     # 2. Clarification (Clarifier + HITL #1)
     needs_clarification: bool
     clarification_questions: list[str]
@@ -28,9 +45,12 @@ class ResearchState(TypedDict, total=False):
 
     # 3. Planning & Approval (Planner + HITL #2)
     report_outline: list[str]
+    outline_sections: list[OutlineSection]
     plan_tasks: list[SubTask]
     plan_approved: bool
     plan_feedback: str | None
+    replan_target_section_ids: list[str]
+    replan_target_task_ids: list[str]
 
     # 4. Fan-Out / Fan-In parallel research
     pending_tasks: list[SubTask]
@@ -42,6 +62,7 @@ class ResearchState(TypedDict, total=False):
     max_revisions: int
     draft_report: str
     citation_errors: list[str]
+    verification_findings: list[dict[str, Any]]
     verifier_feedback: str
     verify_retry_count: int
     max_verify_retries: int
@@ -95,8 +116,8 @@ class RAGResearcherState(TypedDict, total=False):
     # 迭代多跳检索内部状态
     hop_count: int                      # 已执行的检索轮数
     max_hops: int                       # 最大检索轮数（默认 2）
-    section_catalog_text: str           # 格式化后的多文件章节目录清单
-    routed_file_ids: list[str]          # 两级目录导航第 1 步锁定的候选文档 ID 列表
+    document_catalog_text: str          # 格式化后的全部授权文档名录（文件名/首页标题/代表章节）
+    section_catalog_text: str           # 格式化后的全部授权文件章节目录清单（含页码）
     pending_queries: list[dict[str, Any]]   # 本轮待执行的子查询列表（序列化 RAGSubQuery）
     pending_section_reads: list[dict[str, Any]]  # 本轮待执行的定向跳章/按页精读请求（序列化 RAGSectionReadRequest）
     executed_queries: list[str]         # 已执行过的查询词记录（防止多跳重复查询）

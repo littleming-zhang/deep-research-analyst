@@ -7,7 +7,12 @@ from typing import Any, Literal
 from langgraph.graph import END, START, StateGraph
 
 from deep_research.core.llm import invoke_structured
-from deep_research.core.schemas import CodeGenOutput, EvidenceNote, SpecialistFindingOutput
+from deep_research.core.schemas import (
+    CodeGenOutput,
+    EvidenceNote,
+    GroundedClaim,
+    SpecialistFindingOutput,
+)
 from deep_research.graph.state import DataAnalystState, SpecialistOutputState
 from deep_research.prompts.researchers import (
     DATA_ANALYST_CODEGEN_SYSTEM_PROMPT,
@@ -136,13 +141,32 @@ def build_data_analyst_subgraph(services: ServiceContainer):
             ),
         ]
         summary = invoke_structured(services.strong_llm, SpecialistFindingOutput, messages)
+        quotes = summary.raw_quotes or [
+            line.strip()
+            for line in state.get("exec_stdout", "").splitlines()
+            if line.strip()
+        ][:12] or [state.get("exec_stdout", "")[:300]]
+        grounded_claims = [
+            GroundedClaim(
+                claim_id=f"{source_id}_c{idx}",
+                claim=q if len(q) <= 220 else q[:220] + "...",
+                evidence_text=q,
+                derived_reasoning=f"Python 沙箱代码执行输出（任务 {task.task_id}）",
+                file_id=target_ref,
+                chunk_id=f"stdout_{idx}",
+                source_query=task.query,
+            )
+            for idx, q in enumerate(quotes, start=1)
+            if q and q.strip()
+        ]
         note = EvidenceNote(
             source_id=source_id,
             task_id=task.task_id,
             agent_type="data_analysis",
             source_ref=target_ref,
             key_findings=summary.key_findings,
-            raw_quotes=summary.raw_quotes or [state.get("exec_stdout", "")[:300]],
+            raw_quotes=quotes,
+            grounded_claims=grounded_claims,
             chart_paths=state.get("chart_paths", []),
             generated_code=state.get("generated_code", ""),
             status=summary.status,

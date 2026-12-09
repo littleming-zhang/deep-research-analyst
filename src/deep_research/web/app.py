@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from deep_research.core.config import load_settings
 from deep_research.graph.builder import build_research_graph, create_services
 from deep_research.memory.checkpointer import sqlite_checkpointer
-from deep_research.web.routes import files, reports, runs, uploads
+from deep_research.web.routes import domain, files, reports, runs, uploads
 from deep_research.web.services.event_log import EventLog
 from deep_research.web.services.graph_runner import GraphRunner
 from deep_research.web.services.report_service import ReportService
@@ -50,6 +50,8 @@ def create_app(project_root: Path = PROJECT_ROOT) -> FastAPI:
                 message = "服务在执行期间重启；本次任务已停止，请新建研究重新运行。"
                 repository.set_status(run_id, "failed", message)
                 events.append(run_id, "run.failed", {"status": "failed", "message": message})
+            app.state.project_root = project_root
+            app.state.services = services
             app.state.runs = RunService(
                 repository,
                 events,
@@ -58,7 +60,10 @@ def create_app(project_root: Path = PROJECT_ROOT) -> FastAPI:
                 rag=services.rag,
             )
             app.state.reports = ReportService(
-                project_root, runner, chart_root=settings.sandbox.chart_output_root
+                project_root,
+                runner,
+                chart_root=settings.sandbox.chart_output_root,
+                repository=repository,
             )
             try:
                 yield
@@ -69,6 +74,7 @@ def create_app(project_root: Path = PROJECT_ROOT) -> FastAPI:
                         dependency.close()
 
     app = FastAPI(title="Deep Research Analyst", lifespan=lifespan)
+    app.include_router(domain.router)
     app.include_router(runs.router)
     app.include_router(uploads.router)
     app.include_router(files.router)

@@ -13,6 +13,8 @@ from deep_research.core.config import AppSettings
 from deep_research.core.schemas import (
     SubTask,
     WebClaimDraft,
+    WebClaimReview,
+    WebClaimVerificationOutput,
     WebDistillOutput,
     WebEvidenceCheckOutput,
     WebQueryPlanOutput,
@@ -330,6 +332,17 @@ class _MultiHopWebLLM:
                         status="found",
                     )
 
+                if schema is WebClaimVerificationOutput:
+                    return WebClaimVerificationOutput(
+                        reviews=[
+                            WebClaimReview(
+                                claim_index=0,
+                                verdict="supported",
+                                source_role="primary",
+                            )
+                        ]
+                    )
+
                 raise AssertionError(f"Unexpected schema: {schema}")
 
         return _Runner()
@@ -377,7 +390,7 @@ def test_deep_web_subgraph_multi_hop_deep_fetch_and_hallucination_guard() -> Non
     assert len(notes) == 1
     note = notes[0]
     assert note.source_id == "web_T1"
-    assert note.status == "found"
+    assert note.status == "partial"  # 伪造 W99 被丢弃
     # Hallucinated W99 must be dropped; only 1 verified claim remains
     assert len(note.grounded_claims) == 1
     claim = note.grounded_claims[0]

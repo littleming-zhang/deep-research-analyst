@@ -1,0 +1,32 @@
+skill_id: investor_pitch
+name: 投委会路演 · 战略资本风
+tagline: 投资人视角 + 增长引擎与护城河拆解
+description: 面向董事/投资人/战略评审会的精炼路演风格，以深墨绿与暖金为品牌基调，突出核心财务指标、增长飞轮、风险对冲与量化 ROI。
+best_for:
+  - 投委会 / 战略预算审批
+  - 年度战略规划路演
+  - 重点专项立项汇报
+default_slide_count: 9
+font_title: Microsoft YaHei
+font_body: Microsoft YaHei
+palette:
+  bg: "FFFFFF"
+  cover_bg: "0F2E28"
+  surface: "F4F8F6"
+  primary: "0F2E28"
+  accent: "C48A29"
+  text: "162420"
+  muted: "596E68"
+  cover_text: "FFFFFF"
+  border: "D5E2DC"
+  positive: "167A59"
+  warning: "B45309"
+  danger: "C83E37"
+layout_highlights:
+  - 深墨绿+暖金高级质感
+  - 投委会结论先行
+  - 核心财务与 ROI 指标卡
+  - 风险对冲与下一步里程碑
+prompt_instructions: >
+  以投资人与CFO审视视角编写：先亮出核心经营结论与财务亮点（kpi_cards），再用图表与数据表剖析核心增长/毛利驱动因子，
+  最后明确资源诉求、风险边界与量化收益测算（recommendations）。每页控制在 3~4 条直击要害的短句。

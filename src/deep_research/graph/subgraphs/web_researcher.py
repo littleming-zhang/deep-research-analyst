@@ -13,7 +13,9 @@ Plan Queries -> Search & Credibility Rank -> Selective Deep Fetch & Online Mini-
 
 from __future__ import annotations
 
+import json
 import logging
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from typing import Any
@@ -22,8 +24,10 @@ from langgraph.graph import END, START, StateGraph
 
 from deep_research.core.llm import invoke_structured
 from deep_research.core.schemas import (
+    CorroboratingSource,
     EvidenceNote,
     GroundedClaim,
+    WebClaimVerificationOutput,
     WebDistillOutput,
     WebEvidenceCheckOutput,
     WebQueryPlanOutput,
@@ -31,6 +35,8 @@ from deep_research.core.schemas import (
 )
 from deep_research.graph.state import SpecialistOutputState, WebResearcherState
 from deep_research.prompts.researchers import (
+    WEB_CLAIM_VERIFY_SYSTEM_PROMPT,
+    WEB_CLAIM_VERIFY_USER_TEMPLATE,
     WEB_EVIDENCE_EVAL_SYSTEM_PROMPT,
     WEB_EVIDENCE_EVAL_USER_TEMPLATE,
     WEB_QUERY_REWRITE_SYSTEM_PROMPT,
@@ -38,6 +44,7 @@ from deep_research.prompts.researchers import (
     WEB_RESEARCHER_SYSTEM_PROMPT,
     WEB_RESEARCHER_USER_TEMPLATE,
 )
+from deep_research.services.evidence_validation import claim_numbers_supported, find_source_quote
 from deep_research.services.interfaces import SearchResult, ServiceContainer
 from deep_research.services.search import (
     classify_domain_credibility,
@@ -48,6 +55,24 @@ from deep_research.services.search import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _site_owner_key(domain: str) -> str:
+    """Approximate the site owner so sibling subdomains do not count as independent."""
+    parts = domain.lower().strip(".").split(".")
+    if len(parts) < 2:
+        return domain.lower().strip(".")
+    compound_suffixes = {"co.uk", "org.uk", "com.cn", "org.cn", "gov.cn", "edu.cn", "com.au"}
+    if len(parts) >= 3 and ".".join(parts[-2:]) in compound_suffixes:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _attributed_claim(claim: str, domain: str) -> str:
+    """Keep a single-source statement explicitly attributed in downstream summaries."""
+    if claim.startswith(("据", "根据", "According to", "according to")):
+        return claim
+    return f"据 {domain} 所述，{claim}"
 
 
 def _serialize_search_result(item: SearchResult, *, fetch_attempted: bool = False) -> dict[str, Any]:
@@ -627,11 +652,12 @@ def build_web_researcher_subgraph(services: ServiceContainer):
         ]
         distilled = invoke_structured(services.fast_llm, WebDistillOutput, messages)
 
-        # 建立真实网页池查表：所有 URL/标题/发布时间/权威度 100% 由代码回填，严禁 LLM 伪造链接！
+        # 只接受真实网页池中的 doc_id；引文必须逐字来自该网页的可见证据文本。
         real_doc_map: dict[str, dict[str, Any]] = {
             str(item["doc_id"]).upper(): item for item in evidence_pool
         }
-        grounded_claims: list[GroundedClaim] = []
+        candidates: list[dict[str, Any]] = []
+        review_input: list[dict[str, Any]] = []
         for draft in distilled.claims:
             did = draft.doc_id.strip().upper()
             real = real_doc_map.get(did)
@@ -642,47 +668,228 @@ def build_web_researcher_subgraph(services: ServiceContainer):
             ev_txt = draft.evidence_text.strip()
             if not claim_txt or not ev_txt:
                 continue
+            if not str(real.get("url", "")).strip():
+                logger.warning("Web Distill 引用了没有 URL 的结果 '%s'，已丢弃。", did)
+                continue
+            match = find_source_quote(str(real.get("content", "")), ev_txt)
+            if match is None:
+                logger.warning("Web Distill 引文不在网页 '%s' 的证据内容中，已丢弃。", did)
+                continue
+            source_quote = match[0]
+            if not claim_numbers_supported(claim_txt, source_quote):
+                logger.warning("Web Distill 结论包含引文中没有的数字，已丢弃: %s", did)
+                continue
+            index = len(candidates)
+            candidates.append({"doc_id": did, "claim": claim_txt, "quote": source_quote, "real": real})
+            review_input.append(
+                {
+                    "claim_index": index,
+                    "claim": claim_txt,
+                    "evidence_text": source_quote,
+                    "source_doc_id": did,
+                    "source_domain": real.get("domain", ""),
+                    "source_tier": real.get("credibility_tier", "standard"),
+                    "fetched_full_text": bool(real.get("fetched_full_text", False)),
+                    "published_date": real.get("published_date", ""),
+                }
+            )
 
+        # 第二个模型调用评估声明本身与网页来源；缺失、重复或异常的核验结果一律拒绝。
+        reviews_by_index: dict[int, Any] = {}
+        verification_failed = False
+        if candidates:
+            try:
+                verification = invoke_structured(
+                    services.strong_llm,
+                    WebClaimVerificationOutput,
+                    [
+                        ("system", WEB_CLAIM_VERIFY_SYSTEM_PROMPT),
+                        (
+                            "user",
+                            WEB_CLAIM_VERIFY_USER_TEMPLATE.format(
+                                query=task.query,
+                                contradictions="；".join(contradictions) or "无",
+                                search_context=context,
+                                candidates_json=json.dumps(review_input, ensure_ascii=False),
+                            ),
+                        ),
+                    ],
+                )
+                counts = Counter(review.claim_index for review in verification.reviews)
+                reviews_by_index = {
+                    review.claim_index: review
+                    for review in verification.reviews
+                    if counts[review.claim_index] == 1 and 0 <= review.claim_index < len(candidates)
+                }
+            except Exception as exc:  # noqa: BLE001
+                verification_failed = True
+                logger.warning("Web 独立证据核验失败，候选声明全部拒绝: %s", exc)
+
+        grounded_claims: list[GroundedClaim] = []
+        attributed_count = 0
+        followups: list[dict[str, Any]] = []
+        executed_lower = {q.strip().lower() for q in (state.get("executed_queries") or [])}
+        can_search_more = int(state.get("hop_count", 1)) < int(
+            state.get("max_hops", search_cfg.max_search_hops)
+        )
+        for index, candidate in enumerate(candidates):
+            review = reviews_by_index.get(index)
+            if review is None:
+                continue
+            real = candidate["real"]
             real_url = str(real.get("url", ""))
             real_domain = str(real.get("domain") or extract_domain(real_url))
             tier = str(real.get("credibility_tier") or classify_domain_credibility(real_domain)[0])
+            if tier == "blocked":
+                continue
+            source_full = bool(real.get("fetched_full_text", False))
+
+            # 佐证必须来自不同站点、已抓取正文，且模型给出的引文确实存在于该网页。
+            verified_corroborations: list[CorroboratingSource] = []
+            seen_sites = {_site_owner_key(real_domain)}
+            for corroboration in review.corroborations:
+                other = real_doc_map.get(corroboration.doc_id.strip().upper())
+                if other is None or not other.get("fetched_full_text"):
+                    continue
+                other_url = str(other.get("url", "")).strip()
+                if not other_url:
+                    continue
+                other_domain = str(other.get("domain") or extract_domain(other_url))
+                site_key = _site_owner_key(other_domain)
+                if site_key in seen_sites:
+                    continue
+                other_match = find_source_quote(
+                    str(other.get("content", "")), corroboration.evidence_text
+                )
+                if other_match and claim_numbers_supported(candidate["claim"], other_match[0]):
+                    seen_sites.add(site_key)
+                    verified_corroborations.append(
+                        CorroboratingSource(
+                            url=other_url,
+                            title=str(other.get("title", "")),
+                            evidence_text=other_match[0],
+                        )
+                    )
+
+            corroborated = bool(verified_corroborations)
+
+            primary_full = (
+                review.source_role == "primary"
+                and source_full
+                and tier in {"authoritative", "reputable"}
+            )
+            disposition = "reject"
+            if review.verdict == "supported":
+                if primary_full or corroborated:
+                    disposition = "supported"
+                elif source_full and tier != "low":
+                    disposition = "needs_corroboration" if can_search_more else "attributed"
+                else:
+                    disposition = "needs_corroboration"
+            elif review.verdict == "attributed":
+                disposition = (
+                    "attributed"
+                    if source_full or tier in {"authoritative", "reputable"}
+                    else "needs_corroboration"
+                )
+                if disposition == "attributed" and can_search_more and review.verification_query:
+                    disposition = "needs_corroboration"
+            elif review.verdict == "needs_corroboration":
+                disposition = "needs_corroboration"
+
+            if disposition == "needs_corroboration":
+                if can_search_more and len(followups) < 2:
+                    query = (review.verification_query or f"{candidate['claim']} official source").strip()
+                    query = query[:240].strip()
+                    if query and query.lower() not in executed_lower:
+                        executed_lower.add(query.lower())
+                        followups.append(
+                            WebSubQuery(query=query, topic="general", intent="verification").model_dump()
+                        )
+                continue
+            if disposition == "reject":
+                continue
+
+            claim_text = candidate["claim"]
+            if disposition == "attributed":
+                claim_text = _attributed_claim(claim_text, real_domain)
+                attributed_count += 1
             grounded_claims.append(
                 GroundedClaim(
-                    claim=claim_txt,
-                    evidence_text=ev_txt,
+                    claim=claim_text,
+                    evidence_text=candidate["quote"],
                     file_id=real_domain,
-                    chunk_id=did,
+                    chunk_id=candidate["doc_id"],
                     url=real_url,
                     title=str(real.get("title", "")),
                     published_date=str(real.get("published_date", "")),
                     credibility_tier=tier,
+                    corroborating_sources=verified_corroborations,
                     source_query=str(real.get("source_query", "")),
                     relevance_score=float(real["score"]) if real.get("score") is not None else None,
                 )
             )
 
-        status = distilled.status
-        if not grounded_claims and status == "found":
-            status = "not_found"
+        # 有可执行的补证查询时，暂不产出证据卡片；下一轮将连同旧网页重新提炼和核验。
+        if followups:
+            return {"pending_queries": followups, "is_sufficient": False}
 
-        raw_quotes = [gc.evidence_text for gc in grounded_claims]
         if grounded_claims:
-            cited_refs = [f"[{gc.title or gc.url}]({gc.url})" for gc in grounded_claims if gc.url]
-            final_source_ref = " ; ".join(dict.fromkeys(cited_refs)) or state.get("source_ref", "web")
+            key_findings = "；".join(dict.fromkeys(gc.claim.rstrip("。；") for gc in grounded_claims)) + "。"
+            status = (
+                "found"
+                if attributed_count == 0
+                and len(grounded_claims) == len(distilled.claims)
+                and distilled.status == "found"
+                else "partial"
+            )
         else:
-            final_source_ref = state.get("source_ref", "web")
+            key_findings = (
+                "网页证据核验失败，无法给出可靠结论。"
+                if verification_failed
+                else "未找到可核实的网页证据。"
+            )
+            status = "error" if verification_failed else "not_found"
+
+        raw_quotes = list(
+            dict.fromkeys(
+                quote
+                for gc in grounded_claims
+                for quote in [gc.evidence_text, *(src.evidence_text for src in gc.corroborating_sources)]
+            )
+        )
+        if grounded_claims:
+            cited_refs = []
+            for gc in grounded_claims:
+                if gc.url:
+                    cited_refs.append(f"[{gc.title or gc.url}]({gc.url})")
+                for source in gc.corroborating_sources:
+                    cited_refs.append(f"[{source.title or source.url}]({source.url})")
+            final_source_ref = " ; ".join(dict.fromkeys(cited_refs)) or "verified_web_source"
+        else:
+            final_source_ref = "no_verified_web_claims"
 
         note = EvidenceNote(
             source_id=source_id,
             task_id=task.task_id,
             agent_type="web",
             source_ref=final_source_ref,
-            key_findings=distilled.key_findings,
+            key_findings=key_findings,
             raw_quotes=raw_quotes,
             grounded_claims=grounded_claims,
             status=status,
         )
         return {"research_notes": [note]}
+
+    def route_after_distill(state: WebResearcherState) -> str:
+        """Use a bounded verification search when a web claim lacks reliable support."""
+        if (
+            state.get("pending_queries")
+            and not state.get("is_sufficient", True)
+            and int(state.get("hop_count", 1)) < int(state.get("max_hops", search_cfg.max_search_hops))
+        ):
+            return "search_and_rank"
+        return "end"
 
     graph = StateGraph(WebResearcherState, output_schema=SpecialistOutputState)
     graph.add_node("plan_queries", plan_queries_step)
@@ -700,5 +907,7 @@ def build_web_researcher_subgraph(services: ServiceContainer):
         route_after_eval,
         {"search_and_rank": "search_and_rank", "distill": "distill"},
     )
-    graph.add_edge("distill", END)
+    graph.add_conditional_edges(
+        "distill", route_after_distill, {"search_and_rank": "search_and_rank", "end": END}
+    )
     return graph.compile()

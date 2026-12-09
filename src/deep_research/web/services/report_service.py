@@ -11,7 +11,19 @@ from pathlib import Path
 import pymupdf
 from markdown_it import MarkdownIt
 
+from deep_research.domain import (
+    OpsAnalysisSnapshot,
+    PptTemplateStore,
+    PresentationDeck,
+    export_ops_excel_workbook,
+    export_ops_word_report,
+    load_metric_dictionary,
+    load_ppt_skills,
+    plan_presentation_deck,
+    render_deck_to_pptx,
+)
 from deep_research.web.services.graph_runner import GraphRunner
+from deep_research.web.services.run_repository import RunRepository
 
 IMAGE_RE = re.compile(r"(!\[[^\]]*\]\()([^\s)]+)(\))")
 
@@ -22,6 +34,7 @@ class ReportService:
         project_root: Path,
         runner: GraphRunner,
         chart_root: Path | str | None = None,
+        repository: RunRepository | None = None,
     ) -> None:
         self.root = project_root.resolve()
         if chart_root is None:
@@ -32,9 +45,18 @@ class ReportService:
                 candidate if candidate.is_absolute() else self.root / candidate
             ).resolve()
         self.runner = runner
+        self.repository = repository
+        self.ppt_templates = PptTemplateStore(self.root / "data" / "ppt_templates")
 
     def _state(self, run_id: str) -> dict:
         return self.runner.snapshot(run_id).values
+
+    def _raw_report(self, run_id: str) -> str:
+        if self.repository is not None:
+            override = self.repository.get_report_override(run_id)
+            if override:
+                return override
+        return self._state(run_id).get("final_report", "")
 
     def _assets(self, run_id: str) -> dict[str, tuple[str, Path]]:
         assets: dict[str, tuple[str, Path]] = {}
@@ -78,11 +100,11 @@ class ReportService:
 
     def markdown_for_view(self, run_id: str) -> str:
         return self._rewrite(
-            self._state(run_id).get("final_report", ""), self._assets(run_id), "view", run_id
+            self._raw_report(run_id), self._assets(run_id), "view", run_id
         )
 
     def markdown_bundle(self, run_id: str) -> bytes:
-        report = self._state(run_id).get("final_report", "")
+        report = self._raw_report(run_id)
         assets = self._assets(run_id)
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
@@ -92,7 +114,7 @@ class ReportService:
         return output.getvalue()
 
     def pdf(self, run_id: str) -> bytes:
-        report = self._state(run_id).get("final_report", "")
+        report = self._raw_report(run_id)
         report = self._rewrite(report, self._assets(run_id), "pdf", run_id)
         html = MarkdownIt("commonmark", {"html": False}).enable("table").render(report)
         css = """
@@ -132,3 +154,114 @@ class ReportService:
         finally:
             writer.close()
         return output.getvalue()
+
+    def excel_workpaper(self, run_id: str) -> bytes:
+        state = self._state(run_id)
+        raw_ops = state.get("ops_snapshot")
+        if not raw_ops:
+            raise ValueError("当前任务不包含企业经营分析快照，无法导出 Excel 核算底稿")
+        snapshot = OpsAnalysisSnapshot.model_validate(raw_ops)
+        domain_id = state.get("domain_id") or "saas_ops"
+        mdict = load_metric_dictionary(domain_id)
+        return export_ops_excel_workbook(snapshot, metrics=mdict)
+
+    def docx(self, run_id: str) -> bytes:
+        state = self._state(run_id)
+        raw_report = self._raw_report(run_id)
+        raw_ops = state.get("ops_snapshot")
+        snapshot = OpsAnalysisSnapshot.model_validate(raw_ops) if raw_ops else None
+        assets = self._assets(run_id)
+        chart_lookup = {source: path for source, path in assets.values()}
+        notes = [n.model_dump() for n in state.get("research_notes", [])]
+        title = state.get("user_query") or (
+            f"{snapshot.company} {snapshot.analysis_quarter} 经营分析报告" if snapshot else "深度研究报告"
+        )
+        return export_ops_word_report(
+            title=str(title),
+            markdown=raw_report,
+            snapshot=snapshot,
+            evidence_notes=notes,
+            chart_lookup=chart_lookup,
+        )
+
+    def list_ppt_skills(self) -> list[dict]:
+        return [s.model_dump() for s in load_ppt_skills(self.root)]
+
+    def ppt_preview(
+        self,
+        run_id: str,
+        *,
+        skill_id: str = "executive_navy",
+        custom_prompt: str = "",
+        slide_count: int | None = None,
+        llm=None,
+    ) -> dict:
+        state = self._state(run_id)
+        raw_report = self._raw_report(run_id)
+        raw_ops = state.get("ops_snapshot")
+        snapshot = OpsAnalysisSnapshot.model_validate(raw_ops) if raw_ops else None
+        assets = self._assets(run_id)
+        chart_lookup = {source: path for source, path in assets.values()}
+        title = state.get("user_query") or (
+            f"{snapshot.company} {snapshot.analysis_quarter} 经营分析报告" if snapshot else "深度研究报告"
+        )
+        deck = plan_presentation_deck(
+            title=str(title),
+            markdown=raw_report,
+            skill_id=skill_id,
+            custom_prompt=custom_prompt,
+            slide_count=slide_count,
+            snapshot=snapshot,
+            chart_lookup=chart_lookup,
+            llm=llm,
+            project_root=self.root,
+        )
+        return deck.model_dump()
+
+    def pptx(
+        self,
+        run_id: str,
+        *,
+        skill_id: str = "executive_navy",
+        custom_prompt: str = "",
+        template_id: str | None = None,
+        slide_count: int | None = None,
+        deck_override: dict | None = None,
+        llm=None,
+    ) -> bytes:
+        state = self._state(run_id)
+        raw_report = self._raw_report(run_id)
+        raw_ops = state.get("ops_snapshot")
+        snapshot = OpsAnalysisSnapshot.model_validate(raw_ops) if raw_ops else None
+        assets = self._assets(run_id)
+        chart_lookup = {source: path for source, path in assets.values()}
+        title = state.get("user_query") or (
+            f"{snapshot.company} {snapshot.analysis_quarter} 经营分析报告" if snapshot else "深度研究报告"
+        )
+        if deck_override:
+            deck = PresentationDeck.model_validate(deck_override)
+        else:
+            deck = plan_presentation_deck(
+                title=str(title),
+                markdown=raw_report,
+                skill_id=skill_id,
+                custom_prompt=custom_prompt,
+                slide_count=slide_count,
+                snapshot=snapshot,
+                chart_lookup=chart_lookup,
+                llm=llm,
+                project_root=self.root,
+            )
+        template_path: Path | None = None
+        if template_id:
+            tpl = self.ppt_templates.get_template(template_id)
+            if tpl is None:
+                raise ValueError(f"未找到指定的自定义 PPT 母版：{template_id}")
+            template_path = Path(tpl.path)
+        return render_deck_to_pptx(
+            deck,
+            skill_id=skill_id,
+            chart_lookup=chart_lookup,
+            template_path=template_path,
+            project_root=self.root,
+        )

@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import type { ResumeBody, Run, RunEvent } from '../../api/contracts'
+import { ExecutiveDashboard } from '../bizops/ExecutiveDashboard'
 import { ClarificationForm } from '../hitl/ClarificationForm'
 import { PlanEditor } from '../hitl/PlanEditor'
 import { ReportViewer } from '../report/ReportViewer'
@@ -27,6 +28,8 @@ type Props = {
   onCancel: (runId: string) => Promise<void>
   onRetry: (runId: string) => Promise<void>
   onDelete: (runId: string) => Promise<void>
+  onInspectMetric: (metricId: string) => void
+  onReportUpdated: (nextMarkdown: string) => void
 }
 
 const stateLabels: Record<Run['status'], string> = {
@@ -50,6 +53,8 @@ export function RunWorkspace({
   onCancel,
   onRetry,
   onDelete,
+  onInspectMetric,
+  onReportUpdated,
 }: Props) {
   const canCancel = ['queued', 'running', 'waiting_clarification', 'waiting_plan'].includes(
     run.status,
@@ -170,12 +175,24 @@ export function RunWorkspace({
           </div>
         )}
         {run.metrics && run.metrics.segments > 0 && <RunMetricsPanel metrics={run.metrics} />}
+        {run.status === 'completed' && run.ops_snapshot && (
+          <ExecutiveDashboard
+            runId={run.id}
+            snapshot={run.ops_snapshot}
+            bpOfflineNotes={run.bp_offline_notes}
+            onInspectMetric={onInspectMetric}
+          />
+        )}
+
         {run.status === 'completed' && (
           <ReportViewer
             runId={run.id}
             markdown={report || run.report}
             citationErrors={run.citation_errors}
+            verificationFindings={run.verification_findings}
             researchNotes={run.research_notes}
+            canDrilldown={Boolean(run.ops_snapshot)}
+            onReportUpdated={onReportUpdated}
           />
         )}
       </main>

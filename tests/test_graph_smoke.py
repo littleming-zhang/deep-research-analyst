@@ -16,6 +16,8 @@ from deep_research.core.schemas import (
     CriticReview,
     QueryRewriteOutput,
     RAGClaimDraft,
+    RAGClaimReview,
+    RAGClaimVerificationOutput,
     RAGDistillOutput,
     RAGEvidenceCheckOutput,
     RAGQueryRewriteOutput,
@@ -24,6 +26,8 @@ from deep_research.core.schemas import (
     SpecialistFindingOutput,
     SubTask,
     WebClaimDraft,
+    WebClaimReview,
+    WebClaimVerificationOutput,
     WebDistillOutput,
     WebEvidenceCheckOutput,
     WebQueryPlanOutput,
@@ -156,13 +160,20 @@ class _ScriptedLLM:
                     return WebDistillOutput(
                         claims=[
                             WebClaimDraft(
-                                claim="外部公开资料显示行业竞品增速与定价策略保持活跃。",
+                                claim="示例网页包含技术参数、基准测试数据与最新进展说明。",
                                 evidence_text="包含详尽的技术参数、行业基准测试数据与最新进展说明",
                                 doc_id=did,
                             )
                         ],
-                        key_findings="外部联网证据已深度抓取并核实，竞品动态清晰。",
+                        key_findings="示例网页包含技术参数、基准测试数据与最新进展说明。",
                         status="found",
+                    )
+
+                if schema is WebClaimVerificationOutput:
+                    return WebClaimVerificationOutput(
+                        reviews=[
+                            WebClaimReview(claim_index=0, verdict="attributed", source_role="secondary")
+                        ]
                     )
 
                 if schema is RAGQueryRewriteOutput:
@@ -181,13 +192,18 @@ class _ScriptedLLM:
                     return RAGDistillOutput(
                         claims=[
                             RAGClaimDraft(
-                                claim="私有文档显示核心经营指标正向增长。",
-                                evidence_text="针对「年报核心指标营收增长」从文档第 1 页检索到的原文。",
+                                claim="占位文档说明 M2 阶段将升级为 BM25 与向量混合检索。",
+                                evidence_text="M2 阶段将升级为 BM25 + 向量混合检索与 Rerank 重排。",
                                 chunk_id=cid,
                             )
                         ],
-                        key_findings="私有文档证据已提取并核实，指标趋势正向增长。",
+                        key_findings="占位文档说明 M2 阶段将升级为 BM25 与向量混合检索。",
                         status="found",
+                    )
+
+                if schema is RAGClaimVerificationOutput:
+                    return RAGClaimVerificationOutput(
+                        reviews=[RAGClaimReview(claim_index=0, verdict="supported")]
                     )
 
                 if schema is CodeGenOutput:

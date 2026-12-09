@@ -5,6 +5,7 @@ type Props = { events: RunEvent[]; status: RunStatus; reportDraft: string }
 
 const names: Record<string, string> = {
   preprocessor: '资料准备',
+  biz_stage1: 'Stage 1 确定性算账与异常穿透',
   clarifier: '目标澄清',
   clarification_hitl: '澄清确认',
   planner: '研究规划',

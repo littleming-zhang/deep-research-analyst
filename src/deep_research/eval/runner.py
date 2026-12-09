@@ -47,12 +47,11 @@ from deep_research.eval.metrics import (
 )
 from deep_research.eval.schemas import EvalSample
 from deep_research.graph.subgraphs.rag_researcher import (
-    _format_section_catalog,
+    build_full_catalog_context,
     execute_section_reads,
     looks_like_multi_part_query,
     merge_and_rerank_pool,
     resolve_anchor_file_ids,
-    select_routed_file_ids,
 )
 from deep_research.prompts.researchers import (
     RAG_EVIDENCE_EVAL_SYSTEM_PROMPT,
@@ -364,19 +363,16 @@ def _run_agentic_retrieval(
 
     Returns `(ranked_chunks, hops_used, queries_issued)`.
     """
-    # 0. Two-Level Navigation Stage 1: narrow 34-doc corpus -> 1~3 candidate docs before loading TOC
-    routed_file_ids = select_routed_file_ids(
-        query=sample.query,
+    # 0. 基于全部授权文档构建完整文档名录与均衡章节目录（不做前置 3 文档截断）
+    document_catalog_text, catalog_text = build_full_catalog_context(
         rag=rag,
-        fast_llm=fast_llm,
         allowed_file_ids=allowed_file_ids,
-        llm_call_counter=llm_call_counter,
+        max_section_lines=240,
     )
-    sections = rag.list_sections(file_ids=routed_file_ids)
-    # Smart balanced catalog compaction with page numbers (never silently truncates later files!)
-    catalog_text = _format_section_catalog(sections, max_lines=120)
 
     # 1. Query Rewrite / Multi-Query Expansion + Soft Section Routing
+    # 统一在全部授权文件范围内执行检索（allowed_file_ids 为 None 时查全库），不按子查询裁剪文件子集
+    full_target_files = list(allowed_file_ids) if allowed_file_ids else []
     sub_queries: list[RAGSubQuery] = []
     if fast_llm is not None:
         messages = [
@@ -387,7 +383,8 @@ def _run_agentic_retrieval(
                     task_id=sample.sample_id,
                     query=sample.query,
                     section_title=sample.domain,
-                    target_file_ids=routed_file_ids or allowed_file_ids or "全部已上传文档",
+                    target_file_ids=full_target_files or "全部已上传文档",
+                    document_catalog=document_catalog_text,
                     section_catalog=catalog_text,
                 ),
             ),
@@ -399,23 +396,19 @@ def _run_agentic_retrieval(
                 clean_q = sq.query.strip()
                 if not clean_q:
                     continue
-                scoped_files = (
-                    [fid for fid in sq.target_file_ids if fid in allowed_file_ids]
-                    if allowed_file_ids and sq.target_file_ids
-                    else (sq.target_file_ids or (routed_file_ids or allowed_file_ids or []))
-                )
                 sec_filter = sq.section_filter.strip() if sq.section_filter else None
+                # 每条改写子查询一律覆盖全部授权文件，不做单查询文件裁剪
                 sub_queries.append(
                     RAGSubQuery(
                         query=clean_q,
-                        target_file_ids=scoped_files,
+                        target_file_ids=list(full_target_files),
                         section_filter=sec_filter or None,
                     )
                 )
             sub_queries = sub_queries[: variant.max_sub_queries]
-            # Preserve 1 unfiltered original-query anchor (inheriting consensus file routing!)
+            # 保留 1 条不带章节过滤的原始问题锚点查询（同样覆盖全部授权文件）
             orig_q = sample.query.strip()
-            anchor_files = resolve_anchor_file_ids(sub_queries, routed_file_ids, allowed_file_ids)
+            anchor_files = resolve_anchor_file_ids(sub_queries, allowed_file_ids)
             if orig_q and not any(
                 sq.query.strip().lower() == orig_q.lower() and not sq.section_filter
                 for sq in sub_queries
@@ -438,7 +431,7 @@ def _run_agentic_retrieval(
         sub_queries = [
             RAGSubQuery(
                 query=sample.query,
-                target_file_ids=routed_file_ids or allowed_file_ids or [],
+                target_file_ids=list(full_target_files),
                 section_filter=None,
             )
         ]
@@ -450,10 +443,10 @@ def _run_agentic_retrieval(
     hops_used = 1
 
     def _run_sub_query(sq: RAGSubQuery, use_section: bool = True) -> tuple[str, list[RetrievedChunk]]:
-        q_files = sq.target_file_ids or allowed_file_ids or None
+        # 所有子查询统一检索全部授权文件（allowed_file_ids，全库模式为 None）
         hits = rag.retrieve(
             query=sq.query,
-            file_ids=list(q_files) if q_files else None,
+            file_ids=list(allowed_file_ids) if allowed_file_ids else None,
             top_k=max_k,
             section_filter=sq.section_filter if use_section else None,
             allow_section_backfill=True,
@@ -469,20 +462,6 @@ def _run_agentic_retrieval(
     for q_str, hits in hop1_results:
         if hits:
             query_hits.append((q_str, hits))
-
-    # Global-mode safety net: if Stage-1 file routing yielded empty or very weak hits, add 1 global fallback
-    if not allowed_file_ids and routed_file_ids:
-        best_hop1 = max((ch.score for _, hs in query_hits for ch in hs), default=0.0)
-        if not query_hits or best_hop1 < 0.30:
-            fb_hits = rag.retrieve(
-                query=sample.query,
-                file_ids=None,
-                top_k=max_k,
-                section_filter=None,
-                allow_section_backfill=True,
-            )
-            if fb_hits:
-                query_hits.append((f"[global_fallback] {sample.query}", fb_hits))
 
     fused_pairs, used_final_rerank = merge_and_rerank_pool(
         rag,
@@ -516,6 +495,7 @@ def _run_agentic_retrieval(
                         task_id=sample.sample_id,
                         query=sample.query,
                         executed_queries=executed_queries,
+                        document_catalog=document_catalog_text,
                         section_catalog=catalog_text,
                         rag_context=context_txt,
                     ),
@@ -529,15 +509,11 @@ def _run_agentic_retrieval(
                         clean_q = fq.query.strip()
                         if not clean_q or clean_q.lower() in executed_lower:
                             continue
-                        scoped_files = (
-                            [fid for fid in fq.target_file_ids if fid in allowed_file_ids]
-                            if allowed_file_ids and fq.target_file_ids
-                            else (fq.target_file_ids or routed_file_ids or allowed_file_ids or [])
-                        )
+                        # 第 2 轮追查同样一律覆盖全部授权文件，不做单查询文件裁剪
                         followups.append(
                             RAGSubQuery(
                                 query=clean_q,
-                                target_file_ids=scoped_files,
+                                target_file_ids=list(full_target_files),
                                 section_filter=None,  # Hop-2 opens full-doc search
                             )
                         )

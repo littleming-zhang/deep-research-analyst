@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from deep_research.core.schemas import EvidenceNote, FileMeta, SubTask
+from deep_research.core.schemas import EvidenceNote, FileMeta, OutlineSection, SubTask
 
 DOC_FILE_TYPES = {"pdf", "markdown", "text"}
-TABLE_FILE_TYPES = {"csv", "excel"}
+TABLE_FILE_TYPES = {"csv", "excel", "sqlite"}
 
 
 def format_files_summary(files: list[FileMeta]) -> str:
@@ -19,6 +19,25 @@ def format_files_summary(files: list[FileMeta]) -> str:
     return "\n".join(lines)
 
 
+def format_outline_context(
+    report_outline: list[str],
+    outline_sections: list[OutlineSection] | None = None,
+) -> str:
+    """Format report outline with per-section key_points and writing_requirements for Writer/Critic."""
+    if outline_sections:
+        lines: list[str] = []
+        for idx, sec in enumerate(outline_sections, start=1):
+            lines.append(f"{idx}. [{sec.section_id or f'S{idx}'}] {sec.title}")
+            for pt in sec.key_points:
+                lines.append(f"   - 要点：{pt}")
+            if sec.writing_requirements:
+                lines.append(f"   - 写作要求：{sec.writing_requirements}")
+        return "\n".join(lines)
+    if not report_outline:
+        return ""
+    return "\n".join(f"{i}. {title}" for i, title in enumerate(report_outline, start=1))
+
+
 def format_notes_context(notes: list[EvidenceNote]) -> str:
     if not notes:
         return "（暂无证据卡片）"
@@ -30,6 +49,7 @@ def format_notes_context(notes: list[EvidenceNote]) -> str:
         if n.grounded_claims:
             claim_lines = []
             for idx, gc in enumerate(n.grounded_claims, start=1):
+                cid = gc.claim_id or f"{n.source_id}_c{idx}"
                 score_str = f" | score={gc.relevance_score:.2f}" if gc.relevance_score is not None else ""
                 if gc.url:
                     date_str = f" | 日期={gc.published_date}" if gc.published_date else ""
@@ -40,12 +60,16 @@ def format_notes_context(notes: list[EvidenceNote]) -> str:
                     page_str = f"p.{gc.page_number}" if gc.page_number is not None else "p.?"
                     sec_str = f" | 章节={gc.section_path}" if gc.section_path else ""
                     trace = f"file_id={gc.file_id} | chunk_id={gc.chunk_id} | {page_str}{sec_str} | query={gc.source_query}{score_str}"
-                claim_lines.append(
-                    f"    {idx}. [结论] {gc.claim}\n"
-                    f"       [原文依据] \"{gc.evidence_text}\"\n"
-                    f"       [溯源] {trace}"
+                corroboration_text = "".join(
+                    f'\n       [独立佐证] [{src.title or src.url}]({src.url})："{src.evidence_text}"'
+                    for src in gc.corroborating_sources
                 )
-            claims_block = "\n- 细粒度可追溯证据（结论与原文分离）:\n" + "\n".join(claim_lines)
+                claim_lines.append(
+                    f"    - [{cid}] [结论] {gc.claim}\n"
+                    f"       [原文依据] \"{gc.evidence_text}\"\n"
+                    f"       [溯源] {trace}{corroboration_text}"
+                )
+            claims_block = "\n- 细粒度单条可追溯证据（请优先引用具体单条编号如 [web_T1_c1] / [rag_T2_c1] / [biz_scorecard_c1]）:\n" + "\n".join(claim_lines)
         blocks.append(
             f"### [{n.source_id}] (task={n.task_id}, agent={n.agent_type}, status={n.status})\n"
             f"- 出处: {n.source_ref}\n"

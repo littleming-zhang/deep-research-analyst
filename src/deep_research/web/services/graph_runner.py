@@ -46,6 +46,10 @@ class GraphRunner:
 
     @staticmethod
     def _summary(update: dict) -> str:
+        if update.get("ops_snapshot"):
+            anoms = len(update["ops_snapshot"].get("anomalies", []))
+            kpis = len(update["ops_snapshot"].get("executive_kpis", []))
+            return f"确定性经分算账完成：{kpis} 项指标与 {anoms} 条异常穿透"
         if "uploaded_files" in update:
             return f"已检查 {len(update['uploaded_files'])} 个文件"
         if "report_outline" in update:

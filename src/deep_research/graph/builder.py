@@ -9,11 +9,14 @@ from langgraph.graph import END, START, StateGraph
 from deep_research.core.config import AppSettings
 from deep_research.core.llm import LLMFactory
 from deep_research.graph.edges import (
+    route_after_biz_stage1,
     route_after_clarifier,
     route_after_critic,
     route_after_plan_approval,
+    route_after_preprocessor,
     route_after_verifier,
 )
+from deep_research.graph.nodes.biz_stage1 import make_biz_stage1_node
 from deep_research.graph.nodes.clarifier import clarification_hitl_node, make_clarifier_node
 from deep_research.graph.nodes.critic import make_critic_node
 from deep_research.graph.nodes.planner import make_planner_node, plan_approval_hitl_node
@@ -78,6 +81,7 @@ def build_research_graph(services: ServiceContainer, checkpointer: Any = None):
 
     # Main orchestration nodes
     builder.add_node("preprocessor", make_preprocessor_node(services))
+    builder.add_node("biz_stage1", make_biz_stage1_node(services))
     builder.add_node("clarifier", make_clarifier_node(services))
     builder.add_node("clarification_hitl", clarification_hitl_node)
     builder.add_node("planner", make_planner_node(services))
@@ -93,7 +97,16 @@ def build_research_graph(services: ServiceContainer, checkpointer: Any = None):
 
     # Linear & conditional edges
     builder.add_edge(START, "preprocessor")
-    builder.add_edge("preprocessor", "clarifier")
+    builder.add_conditional_edges(
+        "preprocessor",
+        route_after_preprocessor,
+        {"biz_stage1": "biz_stage1", "clarifier": "clarifier"},
+    )
+    builder.add_conditional_edges(
+        "biz_stage1",
+        route_after_biz_stage1,
+        {"clarifier": "clarifier", "planner": "planner"},
+    )
 
     builder.add_conditional_edges(
         "clarifier",

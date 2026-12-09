@@ -1,0 +1,479 @@
+domain_id: "saas_ops"
+domain_name: "企业经营分析（B2B SaaS / 企业服务）"
+company_default: "星云数科（NebulaCloud）"
+version: "2.0.0"
+currency: "万元"
+default_analysis_quarter: "2024Q3"
+
+tables:
+  dim_customers:
+    filename: "dim_customers.csv"
+    description: "客户主数据维度表（约 420 家企业客户，含行业、大区、城市、客群分层与渠道）"
+    primary_keys: ["customer_id"]
+    required_columns:
+      - "customer_id"
+      - "customer_name"
+      - "industry"
+      - "region"
+      - "city"
+      - "tier"
+      - "employee_band"
+      - "acquired_date"
+      - "channel"
+      - "account_owner"
+      - "csm_owner"
+
+  budget_targets:
+    filename: "budget_targets.csv"
+    description: "月度×大区×产品线年度预算（Budget）与滚动预测（Forecast）目标表"
+    primary_keys: ["month", "region", "product_line"]
+    required_columns:
+      - "month"
+      - "quarter"
+      - "region"
+      - "product_line"
+      - "budget_revenue_wan"
+      - "forecast_revenue_wan"
+      - "budget_gross_profit_wan"
+      - "budget_gross_margin"
+      - "budget_sales_expense_wan"
+      - "budget_new_customers"
+      - "budget_ndr"
+
+  gl_financial_entries:
+    filename: "gl_financial_entries.csv"
+    description: "ERP 总账会计凭证级收支成本费用明细表（含会计科目、成本中心、供应商与凭证摘要）"
+    primary_keys: ["entry_id"]
+    required_columns:
+      - "entry_id"
+      - "posting_date"
+      - "month"
+      - "quarter"
+      - "region"
+      - "product_line"
+      - "cost_center"
+      - "account_code"
+      - "account_name"
+      - "account_category"
+      - "amount_wan"
+      - "vendor_or_counterparty"
+      - "memo"
+
+  financial_monthly:
+    filename: "financial_monthly.csv"
+    description: "由总账凭证与回款台账严格汇总生成的月度×大区×产品线经营损益表"
+    primary_keys: ["month", "region", "product_line"]
+    required_columns:
+      - "month"
+      - "quarter"
+      - "region"
+      - "product_line"
+      - "revenue_wan"
+      - "subscription_rev_wan"
+      - "implementation_rev_wan"
+      - "bookings_wan"
+      - "cash_collected_wan"
+      - "ar_ending_wan"
+      - "cloud_cost_wan"
+      - "delivery_labor_cost_wan"
+      - "outsource_cost_wan"
+      - "sales_expense_wan"
+      - "rd_expense_wan"
+      - "ga_expense_wan"
+
+  customer_contracts:
+    filename: "customer_contracts.csv"
+    description: "CRM 合同与 ARR 全生命周期台账（含折扣、非标定制标记、VP 审批状态与竞品信息）"
+    primary_keys: ["contract_id"]
+    required_columns:
+      - "contract_id"
+      - "customer_id"
+      - "customer_name"
+      - "industry"
+      - "region"
+      - "product_line"
+      - "tier"
+      - "quarter"
+      - "sign_date"
+      - "event_type"
+      - "billing_cycle"
+      - "start_arr_wan"
+      - "end_arr_wan"
+      - "arr_delta_wan"
+      - "list_price_wan"
+      - "discount_rate"
+      - "has_custom_dev"
+      - "vp_approved"
+      - "competitor_involved"
+      - "renewal_date"
+      - "health_score"
+      - "p1_tickets_90d"
+      - "account_owner"
+
+  ar_invoices:
+    filename: "ar_invoices.csv"
+    description: "ERP 应收账款开票、回款与账龄明细表（支撑 DSO 与超期坏账风险穿透）"
+    primary_keys: ["invoice_id"]
+    required_columns:
+      - "invoice_id"
+      - "contract_id"
+      - "customer_id"
+      - "customer_name"
+      - "region"
+      - "product_line"
+      - "issue_date"
+      - "due_date"
+      - "paid_date"
+      - "invoice_amount_wan"
+      - "paid_amount_wan"
+      - "outstanding_wan"
+      - "overdue_days"
+      - "aging_bucket"
+      - "status"
+
+  delivery_projects:
+    filename: "delivery_projects.csv"
+    description: "实施交付项目工时、外包采购与验收状态明细表（支撑外包激增穿透至具体项目）"
+    primary_keys: ["project_id"]
+    required_columns:
+      - "project_id"
+      - "contract_id"
+      - "customer_id"
+      - "customer_name"
+      - "region"
+      - "product_line"
+      - "quarter"
+      - "is_custom_heavy"
+      - "vp_approved"
+      - "planned_mandays"
+      - "actual_internal_mandays"
+      - "outsource_mandays"
+      - "outsource_vendor"
+      - "outsource_unit_cost_yuan"
+      - "outsource_cost_wan"
+      - "delivery_status"
+
+  product_usage_tickets_monthly:
+    filename: "product_usage_tickets_monthly.csv"
+    description: "客户月度产品席位活跃度、P1/P2 故障工单与响应时长表（支撑流失预警与故障归因）"
+    primary_keys: ["month", "customer_id"]
+    required_columns:
+      - "month"
+      - "quarter"
+      - "customer_id"
+      - "region"
+      - "product_line"
+      - "tier"
+      - "seats_purchased"
+      - "seats_active"
+      - "seat_utilization"
+      - "monthly_active_days"
+      - "p1_tickets"
+      - "p2_tickets"
+      - "avg_resolve_hours"
+      - "health_score"
+
+  org_headcount:
+    filename: "org_headcount.csv"
+    description: "月度×大区×部门人员编制、离职与人力成本表"
+    primary_keys: ["month", "region"]
+    required_columns:
+      - "month"
+      - "quarter"
+      - "region"
+      - "sales_hc"
+      - "presales_hc"
+      - "delivery_hc"
+      - "cs_hc"
+      - "total_hc"
+      - "monthly_attrition_count"
+      - "monthly_payroll_wan"
+
+materiality_rules:
+  mean_masking:
+    description: "大盘整体预算达成看似达标，但内部存在严重拖累板块的均值陷阱告警"
+    company_attainment_min: 0.95
+    segment_attainment_max: 0.90
+    segment_gap_wan_min: 100.0
+  monthly_spike:
+    description: "单月费用或外包成本相对过去3个月均值异常突刺"
+    spike_ratio_min: 0.25
+    spike_abs_wan_min: 25.0
+    monitored_columns: ["sales_expense_wan", "outsource_cost_wan"]
+  at_risk_ka:
+    description: "未来90天（下一季度）到期的高危 KA 大客户保盘规则"
+    event_type: "upcoming_renewal"
+    tier: "KA"
+    max_health_score: 60
+    min_p1_tickets_90d: 2
+
+metrics:
+  - id: "revenue"
+    name: "确认收入（营收）"
+    layer: "财务结果"
+    formula: "SUM(revenue_wan) [= GL 4001 订阅收入 + 4002 实施收入]"
+    source_tables: ["financial_monthly", "gl_financial_entries"]
+    aggregation: "sum"
+    unit: "万元"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "budget_attainment"
+      yellow: 0.95
+      red: 0.90
+      operator: "lt"
+    anti_confusion: "财务权责发生制确认收入，严禁与签约额（bookings_wan）或回款额（cash_collected_wan）混用。"
+
+  - id: "gross_profit"
+    name: "毛利"
+    layer: "财务结果"
+    formula: "SUM(revenue_wan - (cloud_cost_wan + delivery_labor_cost_wan + outsource_cost_wan))"
+    source_tables: ["financial_monthly", "gl_financial_entries"]
+    aggregation: "sum"
+    unit: "万元"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "budget_attainment"
+      yellow: 0.95
+      red: 0.90
+      operator: "lt"
+    anti_confusion: "直接营业成本 cogs_wan 对应总账 5001/5002/5003 科目，不含销售/研发/管理期间费用。"
+
+  - id: "gross_margin"
+    name: "毛利率"
+    layer: "财务结果"
+    formula: "SUM(gross_profit_wan) / SUM(revenue_wan)"
+    source_tables: ["financial_monthly"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "budget_diff_pct"
+      yellow: -0.015
+      red: -0.030
+      operator: "lt"
+    anti_confusion: "强制采用加权口径（先加总分子分母再相除），严禁对各大区或产品线毛利率求简单算术平均。"
+
+  - id: "operating_profit"
+    name: "营业利润"
+    layer: "财务结果"
+    formula: "SUM(gross_profit_wan - sales_expense_wan - rd_expense_wan - ga_expense_wan)"
+    source_tables: ["financial_monthly"]
+    aggregation: "sum"
+    unit: "万元"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "qoq_change"
+      yellow: -0.15
+      red: -0.30
+      operator: "lt"
+    anti_confusion: "扣除全部期间费用（6001~6201）后的经营营业利润，不含营业外收支与所得税。"
+
+  - id: "budget_attainment_rev"
+    name: "营收预算达成率"
+    layer: "财务结果"
+    formula: "SUM(revenue_wan) / SUM(budget_revenue_wan)"
+    source_tables: ["financial_monthly", "budget_targets"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 0.95
+      red: 0.90
+      operator: "lt"
+    anti_confusion: "实际确认收入与同期静态预算（budget_revenue_wan）之比；需同时关注滚动预测（forecast_revenue_wan）偏差与结构分化。"
+
+  - id: "outsource_cost_ratio"
+    name: "外包实施成本率"
+    layer: "财务结果"
+    formula: "SUM(outsource_cost_wan) / SUM(revenue_wan)"
+    source_tables: ["financial_monthly", "delivery_projects", "gl_financial_entries"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "lower_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 0.12
+      red: 0.18
+      operator: "gt"
+    anti_confusion: "分子为总账 5003 第三方外包实施费（与 delivery_projects.outsource_cost_wan 严格勾稽），2024Q2经分会红线为 <=12%。"
+
+  - id: "ending_arr"
+    name: "期末 ARR"
+    layer: "增长留存"
+    formula: "SUM(end_arr_wan where event_type in ['new', 'renewal', 'expansion', 'contraction'])"
+    source_tables: ["customer_contracts"]
+    aggregation: "sum"
+    unit: "万元"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "qoq_change"
+      yellow: 0.03
+      red: 0.0
+      operator: "lt"
+    anti_confusion: "不含 upcoming_renewal 待续约预估记录；churn 客户期末 ARR 为 0。"
+
+  - id: "ndr"
+    name: "净金额留存率（NDR）"
+    layer: "增长留存"
+    formula: "SUM(end_arr_wan for cohort) / SUM(start_arr_wan for cohort)"
+    source_tables: ["customer_contracts"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 1.00
+      red: 0.92
+      operator: "lt"
+    anti_confusion: "仅统计期初存量老客户池（renewal/expansion/contraction/churn），严禁混入本期新签客户；按金额加权。"
+
+  - id: "grr"
+    name: "总留存/续约率（GRR）"
+    layer: "增长留存"
+    formula: "SUM(MIN(end_arr_wan, start_arr_wan) for cohort) / SUM(start_arr_wan for cohort)"
+    source_tables: ["customer_contracts"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 0.90
+      red: 0.85
+      operator: "lt"
+    anti_confusion: "不计入老客户增购部分，封顶 100%，纯反映老盘子保底能力；强制金额加权。"
+
+  - id: "new_acv"
+    name: "新签客单价（New ACV）"
+    layer: "增长留存"
+    formula: "SUM(end_arr_wan where event_type='new') / COUNT(DISTINCT customer_id where event_type='new')"
+    source_tables: ["customer_contracts"]
+    aggregation: "ratio_of_sums"
+    unit: "万元/客"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "qoq_change"
+      yellow: -0.10
+      red: -0.18
+      operator: "lt"
+    anti_confusion: "分子必须仅限本期新签合同 ARR，严禁用公司总确认收入除以新签客户数！"
+
+  - id: "avg_discount_rate"
+    name: "新签加权平均折扣"
+    layer: "增长留存"
+    formula: "SUM(end_arr_wan where event_type='new') / SUM(list_price_wan where event_type='new')"
+    source_tables: ["customer_contracts"]
+    aggregation: "ratio_of_sums"
+    unit: "折(小数)"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 0.82
+      red: 0.78
+      operator: "lt"
+    anti_confusion: "0.85 代表 85 折，数值越低表示打折越狠；制度底线 0.82，低于 0.78 须 CFO 特批。"
+
+  - id: "sales_expense_ratio"
+    name: "销售费用率"
+    layer: "投入效率"
+    formula: "SUM(sales_expense_wan) / SUM(revenue_wan)"
+    source_tables: ["financial_monthly", "gl_financial_entries"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "lower_is_better"
+    thresholds:
+      basis: "qoq_diff_pct"
+      yellow: 0.025
+      red: 0.050
+      operator: "gt"
+    anti_confusion: "总账 6001(销售薪资提成)+6002(市场推广)+6003(差旅招待) 之和占确认收入的比例。"
+
+  - id: "cac"
+    name: "单客获客成本（CAC）"
+    layer: "投入效率"
+    formula: "SUM(sales_expense_wan) / COUNT(DISTINCT customer_id where event_type='new')"
+    source_tables: ["financial_monthly", "customer_contracts"]
+    aggregation: "ratio_of_sums"
+    unit: "万元/客"
+    direction: "lower_is_better"
+    thresholds:
+      basis: "qoq_change"
+      yellow: 0.15
+      red: 0.25
+      operator: "gt"
+    anti_confusion: "每获取一名新客户所消耗的销售市场总投入，需结合 New ACV 评估回本周期。"
+
+  - id: "revenue_per_hc"
+    name: "季度人均创收"
+    layer: "投入效率"
+    formula: "SUM(revenue_wan) / AVG(total_hc within quarter)"
+    source_tables: ["financial_monthly", "org_headcount"]
+    aggregation: "ratio_of_sums"
+    unit: "万元/人"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "qoq_change"
+      yellow: -0.08
+      red: -0.15
+      operator: "lt"
+    anti_confusion: "分母取该季度各月末在职人数均值（严禁把三个月人数直接相加！）。"
+
+  - id: "cash_collection_ratio"
+    name: "销售回款率"
+    layer: "现金风险"
+    formula: "SUM(cash_collected_wan) / SUM(revenue_wan)"
+    source_tables: ["financial_monthly", "ar_invoices"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "higher_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 0.90
+      red: 0.82
+      operator: "lt"
+    anti_confusion: "实际回款额与确认收入之比，反映收入含金量。"
+
+  - id: "dso_days"
+    name: "应收账款周转天数（DSO）"
+    layer: "现金风险"
+    formula: "(期末 ar_ending_wan / 季度 revenue_wan) * 90"
+    source_tables: ["financial_monthly", "ar_invoices"]
+    aggregation: "ratio_of_sums"
+    unit: "天"
+    direction: "lower_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 55.0
+      red: 70.0
+      operator: "gt"
+    anti_confusion: "分子必须取季度最后一个月末的应收账款余额，严禁对三个月余额求和！"
+
+  - id: "overdue_ar_60d_ratio"
+    name: "逾期60天以上应收占比"
+    layer: "现金风险"
+    formula: "SUM(outstanding_wan where overdue_days > 60) / SUM(outstanding_wan)"
+    source_tables: ["ar_invoices"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "lower_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 0.15
+      red: 0.25
+      operator: "gt"
+    anti_confusion: "衡量高风险长账龄应收款占比，往往由交付验收卡壳或客户信用恶化引发。"
+
+  - id: "delivery_manday_overrun_ratio"
+    name: "实施人天超支率"
+    layer: "交付效率"
+    formula: "SUM(actual_internal_mandays + outsource_mandays - planned_mandays) / SUM(planned_mandays)"
+    source_tables: ["delivery_projects"]
+    aggregation: "ratio_of_sums"
+    unit: "%"
+    direction: "lower_is_better"
+    thresholds:
+      basis: "absolute"
+      yellow: 0.15
+      red: 0.30
+      operator: "gt"
+    anti_confusion: "衡量交付实际耗用总人天超出立项预估人天的比例，用于穿透非标定制失控根因。"

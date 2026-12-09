@@ -438,17 +438,19 @@ def test_p0_p1_two_level_navigation_anchor_inheritance_and_section_reads(tmp_pat
     from deep_research.services.interfaces import SectionInfo
     from deep_research.services.rag import HybridRAGService
 
-    # 1. Anchor inheritance: unanimous LLM target_file_ids -> anchor inherits fin_01 (no cross-company leak!)
+    # 1. Anchor file scope: always preserves full authorized file scope (never narrows to subset).
     sqs = [
         RAGSubQuery(query="AMEX gross margin", target_file_ids=["fin_01"]),
         RAGSubQuery(query="AMEX Consolidated Statements of Income", target_file_ids=["fin_01"]),
     ]
-    assert resolve_anchor_file_ids(sqs, routed_file_ids=["fin_01"], allowed_file_ids=None) == ["fin_01"]
-    assert resolve_anchor_file_ids([], routed_file_ids=["fin_01", "fin_02"], allowed_file_ids=None) == [
-        "fin_01",
-        "fin_02",
+    assert resolve_anchor_file_ids(sqs, allowed_file_ids=None) == []
+    assert resolve_anchor_file_ids([], allowed_file_ids=None) == []
+    assert resolve_anchor_file_ids(sqs, allowed_file_ids=["fin_04", "fin_05", "fin_06", "fin_07"]) == [
+        "fin_04",
+        "fin_05",
+        "fin_06",
+        "fin_07",
     ]
-    assert resolve_anchor_file_ids(sqs, routed_file_ids=["fin_01"], allowed_file_ids=["fin_04"]) == ["fin_04"]
 
     # 2. Compact section catalog: balanced across many files + preserves high-signal sections with page numbers
     many_sections = [
