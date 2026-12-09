@@ -21,7 +21,8 @@ _TABLE_CAPTION_HINT_RE = re.compile(
     r"(?:^table\s*\d|^表\s*\d|consolidated\s+statement|balance\s+sheet|cash\s+flows?|"
     r"statement\s+of\s+(?:income|operations|equity|earnings|comprehensive)|"
     r"\((?:in\s+)?(?:millions|thousands|billions|dollars)|years?\s+ended|fiscal\s+years?|"
-    r"summary\s+of\s+financial|单位\s*[:：]|万元|亿元)",
+    r"summary\s+of\s+financial|合并资产负债表|合并利润表|合并现金流量表|母公司(?:资产负债|利润|现金流量)表|"
+    r"主要会计数据|财务指标|营业收入构成|研发投入|币种\s*[:：]|单位\s*[:：]|万元|亿元)",
     re.IGNORECASE,
 )
 _CAPTION_ABBREV_RE = re.compile(

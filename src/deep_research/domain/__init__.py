@@ -23,16 +23,19 @@ from deep_research.domain.biz_kit import (
 from deep_research.domain.data_audit import AuditCheckItem, DataAuditReport, run_data_audit
 from deep_research.domain.data_source import EnterpriseDataStore
 from deep_research.domain.drilldown import SectionDrilldownResult, run_section_drilldown
-from deep_research.domain.selection_chat import (
-    SelectionAnchor,
-    SelectionChatResult,
-    SurgicalPatch,
-    WebSourceSnippet,
-    apply_surgical_patches,
-    locate_anchor_in_markdown,
-    run_selection_chat,
-)
 from deep_research.domain.exporters import export_ops_excel_workbook, export_ops_word_report
+from deep_research.domain.metrics import (
+    AtRiskKARule,
+    MaterialityRules,
+    MeanMaskingRule,
+    MetricDefinition,
+    MetricDictionary,
+    MetricThreshold,
+    MonthlySpikeRule,
+    TableSchemaSpec,
+    TrafficLight,
+    load_metric_dictionary,
+)
 from deep_research.domain.ppt_exporter import (
     PresentationDeck,
     SlideColumn,
@@ -50,20 +53,18 @@ from deep_research.domain.ppt_skills import (
     get_ppt_skill,
     load_ppt_skills,
 )
-from deep_research.domain.metrics import (
-    AtRiskKARule,
-    MaterialityRules,
-    MeanMaskingRule,
-    MetricDefinition,
-    MetricDictionary,
-    MetricThreshold,
-    MonthlySpikeRule,
-    TableSchemaSpec,
-    TrafficLight,
-    load_metric_dictionary,
+from deep_research.domain.selection_chat import (
+    SelectionAnchor,
+    SelectionChatResult,
+    SurgicalPatch,
+    WebSourceSnippet,
+    apply_surgical_patches,
+    locate_anchor_in_markdown,
+    run_selection_chat,
 )
 
 __all__ = [
+    "BUILTIN_PPT_SKILLS",
     "AnomalyBrief",
     "AtRiskKACard",
     "AtRiskKARule",
@@ -78,7 +79,6 @@ __all__ = [
     "MetricDictionary",
     "MetricThreshold",
     "MonthlySpikeRule",
-    "BUILTIN_PPT_SKILLS",
     "OpsAnalysisSnapshot",
     "PptPalette",
     "PptSkill",
@@ -110,8 +110,8 @@ __all__ = [
     "load_ppt_skills",
     "locate_anchor_in_markdown",
     "plan_presentation_deck",
-    "render_deck_to_pptx",
     "render_budget_heatmap_svg",
+    "render_deck_to_pptx",
     "render_executive_chart_suite_svg",
     "render_outsource_redline_svg",
     "render_waterfall_svg",

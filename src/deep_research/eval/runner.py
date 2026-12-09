@@ -49,7 +49,7 @@ from deep_research.eval.schemas import EvalSample
 from deep_research.graph.subgraphs.rag_researcher import (
     build_full_catalog_context,
     execute_section_reads,
-    looks_like_multi_part_query,
+    looks_like_comparison_query,
     merge_and_rerank_pool,
     resolve_anchor_file_ids,
 )
@@ -358,6 +358,7 @@ def _run_agentic_retrieval(
     max_k: int,
     fast_llm: ChatModelProtocol | None,
     llm_call_counter: list[int],
+    rewrite_cache: dict[tuple[str, tuple[str, ...]], list[RAGSubQuery]] | None = None,
 ) -> tuple[list[RetrievedChunk], int, int]:
     """Execute rewrite_queries -> retrieve -> (optional) evaluate_evidence -> hop-2 retrieve.
 
@@ -373,8 +374,13 @@ def _run_agentic_retrieval(
     # 1. Query Rewrite / Multi-Query Expansion + Soft Section Routing
     # 统一在全部授权文件范围内执行检索（allowed_file_ids 为 None 时查全库），不按子查询裁剪文件子集
     full_target_files = list(allowed_file_ids) if allowed_file_ids else []
+    is_comp = looks_like_comparison_query(sample.query)
+    eff_max_sub = max(variant.max_sub_queries, 3) if is_comp else variant.max_sub_queries
+    cache_key = (sample.sample_id, tuple(full_target_files))
     sub_queries: list[RAGSubQuery] = []
-    if fast_llm is not None:
+    if rewrite_cache is not None and cache_key in rewrite_cache:
+        sub_queries = list(rewrite_cache[cache_key])
+    elif fast_llm is not None:
         messages = [
             ("system", RAG_QUERY_REWRITE_SYSTEM_PROMPT),
             (
@@ -405,7 +411,7 @@ def _run_agentic_retrieval(
                         section_filter=sec_filter or None,
                     )
                 )
-            sub_queries = sub_queries[: variant.max_sub_queries]
+            sub_queries = sub_queries[:eff_max_sub]
             # 保留 1 条不带章节过滤的原始问题锚点查询（同样覆盖全部授权文件）
             orig_q = sample.query.strip()
             anchor_files = resolve_anchor_file_ids(sub_queries, allowed_file_ids)
@@ -418,14 +424,19 @@ def _run_agentic_retrieval(
                     target_file_ids=anchor_files,
                     section_filter=None,
                 )
-                if len(sub_queries) >= variant.max_sub_queries and variant.max_sub_queries >= 2:
-                    sub_queries = [*sub_queries[: variant.max_sub_queries - 1], anchor]
+                # 多主体/多年份对比题保留全部 3 条拆分子查询 + 追加原问题锚点（最多 4 条），绝不丢弃第 3 个对比主体
+                if is_comp:
+                    sub_queries.append(anchor)
+                elif len(sub_queries) >= eff_max_sub >= 2:
+                    sub_queries = [*sub_queries[: eff_max_sub - 1], anchor]
                 else:
                     sub_queries.append(anchor)
+            if rewrite_cache is not None and sub_queries:
+                rewrite_cache[cache_key] = list(sub_queries)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Agentic rewrite failed on %s: %s", sample.sample_id, exc)
     else:
-        sub_queries = _heuristic_expand_queries(sample.query, variant.max_sub_queries)
+        sub_queries = _heuristic_expand_queries(sample.query, eff_max_sub)
 
     if not sub_queries:
         sub_queries = [
@@ -477,8 +488,8 @@ def _run_agentic_retrieval(
     should_early_exit = (
         used_final_rerank
         and len(fused_pairs) >= 2
-        and top1_score >= 0.90
-        and not looks_like_multi_part_query(sample.query)
+        and top1_score >= 0.86
+        and not is_comp
     )
     if variant.max_retrieval_hops >= 2 and fused_pairs and not should_early_exit:
         followups: list[RAGSubQuery] = []
@@ -623,7 +634,7 @@ class AblationRunner:
                 inner=raw_emb,
                 model_tag=self.settings.env.dashscope_embedding_model,
                 store=self._store,
-                max_workers=6,
+                max_workers=3,
             )
             self._cached_reranker = CachedRerankerProvider(
                 inner=raw_rerank,
@@ -638,7 +649,9 @@ class AblationRunner:
             return self._fast_llm
         if self.offline:
             return None
-        self._fast_llm = LLMFactory(self.settings).get_fast_llm()
+        self._fast_llm = LLMFactory(self.settings)._build_client(
+            self.settings.env.fast_model, temperature=0.0
+        )
         return self._fast_llm
 
     def _snapshot_api(self) -> dict[str, dict[str, int]]:
@@ -703,11 +716,26 @@ class AblationRunner:
         )
         indexed_chunks = rag.index_files(corpus_files)
         unique_parents = len({c.parent_id or c.chunk_id for c in rag._chunks_by_id.values()})
+        vector_points = 0
+        try:
+            if rag._collection_exists():
+                vector_points = int(
+                    rag._client.count(collection_name=rag.collection_name, exact=True).count
+                )
+        except Exception:  # noqa: BLE001
+            vector_points = 0
+        if self._embedding is not None and indexed_chunks > 0 and vector_points == 0:
+            logger.error(
+                "索引 %s 向量入库数为 0（共 %d 个文本块），向量检索结果将失效，请检查 Embedding API 状态或余额！",
+                variant.name,
+                indexed_chunks,
+            )
         elapsed = time.perf_counter() - t0
         stats = {
             "docs_indexed": len(corpus_files),
             "child_chunks": indexed_chunks,
             "parent_chunks": unique_parents,
+            "vector_points": vector_points,
             "index_seconds": round(elapsed, 2),
         }
         return rag, stats
@@ -733,6 +761,7 @@ class AblationRunner:
 
         max_k = max(self.ks)
         built_indices: dict[tuple[Any, ...], tuple[HybridRAGService, dict[str, Any]]] = {}
+        shared_rewrite_cache: dict[tuple[str, tuple[str, ...]], list[RAGSubQuery]] = {}
         variant_outputs: list[VariantRunOutput] = []
 
         try:
@@ -790,6 +819,7 @@ class AblationRunner:
                                 max_k=max_k,
                                 fast_llm=fast_llm,
                                 llm_call_counter=llm_calls,
+                                rewrite_cache=shared_rewrite_cache,
                             )
                         else:
                             retrieved = rag.retrieve(

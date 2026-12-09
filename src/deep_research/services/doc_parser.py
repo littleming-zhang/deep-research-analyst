@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
 import logging
 import re
@@ -36,7 +37,14 @@ ElementKind = Literal["heading", "text", "table", "figure", "footnote"]
 DEFAULT_SKIP_PAGE_ROLES: tuple[PageRole, ...] = ("cover", "toc", "references")
 
 _PAGE_NUM_RE = re.compile(
-    r"^(?:[-—–·\s]*\d{1,4}[-—–·\s]*|page\s*\d+(?:\s*(?:of|/)\s*\d+)?|第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?)$",
+    r"^(?:[-—–·\s]*\d{1,4}[-—–·\s]*|\d{1,4}\s*/\s*\d{1,4}|page\s*\d+(?:\s*(?:of|/)\s*\d+)?|第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?)$",
+    re.IGNORECASE,
+)
+_CN_CHECKBOX_NOISE_RE = re.compile(
+    r"^[□☑✓√×\uf052\uf0a3\s]*(?:适用|不适用)[□☑✓√×\uf052\uf0a3\s]*(?:适用|不适用)?[□☑✓√×\uf052\uf0a3\s]*$"
+)
+_TOC_NOISE_RE = re.compile(
+    r"^(?:OLE_LINK\d+|_Toc\d+|_Ref\d+|_Hlk\d+|Bookmark\d+|\d+(?:\s*/\s*\d+)?)$",
     re.IGNORECASE,
 )
 _ARXIV_WATERMARK_RE = re.compile(r"^arXiv:\d{4}\.\d+(?:v\d+)?\b", re.IGNORECASE)
@@ -48,14 +56,16 @@ _TOC_TITLE_RE = re.compile(r"^(?:目\s*录|table\s+of\s+contents|contents)$", re
 _STANDALONE_PAGE_NUM_RE = re.compile(r"^(?:[1-9]\d{0,2}|[ivxlcdm]{1,6})$", re.IGNORECASE)
 _FINANCIAL_TABLE_GUARD_RE = re.compile(
     r"(?:consolidated\s+statement|balance\s+sheet|statements?\s+of\s+(?:income|operations|cash\s+flows|equity|earnings)|"
-    r"\(in\s+(?:millions|thousands|billions)|[$€£¥]\s*\d|\d{1,3},\d{3})",
+    r"\(in\s+(?:millions|thousands|billions)|[$€£¥]\s*\d|\d{1,3},\d{3}|"
+    r"合并资产负债表|合并利润表|合并现金流量表|母公司资产负债表|母公司利润表|母公司现金流量表|"
+    r"主要会计数据和财务指标|分季度主要财务数据|单位\s*[:：]\s*元)",
     re.IGNORECASE,
 )
 _CN_H1_RE = re.compile(r"^第[一二三四五六七八九十百0-9]+[章节篇部]\s*\S*")
 _CN_H2_RE = re.compile(r"^[一二三四五六七八九十]+[、.．]\s*\S+")
 _ROMAN_H1_RE = re.compile(r"^[IVX]{1,4}\.\s+[A-Z][A-Za-z0-9\s\-\u2013\u2014:&/]{2,70}$")
 _LETTER_H2_RE = re.compile(r"^[A-Z]\.\s+[A-Z][A-Za-z0-9\s\-\u2013\u2014:&/]{2,70}$")
-_NUM_H1_RE = re.compile(r"^\d{1,2}\.?\s+[A-Z\u4e00-\u9fff]\S*")
+_NUM_H1_RE = re.compile(r"^(?:\d{1,2}[.、．]\s*[A-Z\u4e00-\u9fff]\S*|\d{1,2}\s+[A-Z][A-Za-z]\S*)")
 _NUM_H2_RE = re.compile(r"^\d{1,2}\.\d{1,2}\.?\s+\S+")
 _NUM_H3_RE = re.compile(r"^\d{1,2}\.\d{1,2}\.\d{1,2}\.?\s+\S+")
 _KNOWN_H1_RE = re.compile(
@@ -614,8 +624,12 @@ _FINANCIAL_STMT_HEADING_RE = re.compile(
     r"^(?:CONSOLIDATED\s+STATEMENTS?\s+OF\s+"
     r"(?:INCOME|OPERATIONS|EARNINGS|CASH\s+FLOWS|COMPREHENSIVE\s+INCOME|"
     r"EQUITY|SHAREHOLDERS.?\s+EQUITY|STOCKHOLDERS.?\s+EQUITY)|"
-    r"CONSOLIDATED\s+BALANCE\s+SHEETS?)\b",
+    r"CONSOLIDATED\s+BALANCE\s+SHEETS?|"
+    r"(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:合并|母公司)(?:资产负债表|利润表|现金流量表|所有者权益变动表))\b",
     re.IGNORECASE,
+)
+_CN_DATE_OR_AMOUNT_RE = re.compile(
+    r"^(?:\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}\s*年\s*\d{1,2}\s*月|\d{1,3}(?:,\d{3})+)"
 )
 _EXPLICIT_STRUCT_HEADING_RE = re.compile(
     r"^(?:ARTICLE|CHAPTER|SECTION|APPENDIX)\s+[A-Z0-9]+(?:\.[0-9]+)?\b",
@@ -640,7 +654,12 @@ def _detect_heading_level(
     single_line = re.sub(r"\s+", " ", text).strip()
     if not single_line or len(single_line) > 120:
         return None
-    if _ARXIV_WATERMARK_RE.match(single_line):
+    if _ARXIV_WATERMARK_RE.match(single_line) or _CN_DATE_OR_AMOUNT_RE.match(single_line):
+        return None
+    # Reject wrapped prose lines containing internal sentence breaks or multiple commas
+    if any(ch in single_line[:-1] for ch in ("。", "！", "？", "；")) or (
+        single_line.count("，") + single_line.count(",") >= 2
+    ):
         return None
     # Reject numeric-only or symbol-heavy rows (e.g. bold metric values inside three-line tables or '…')
     if not _HAS_WORD_RE.search(single_line):
@@ -688,17 +707,19 @@ def _detect_heading_level(
     # Strong structural regex signals (IEEE Roman numerals, numbered sections, Chinese chapters, standard sections)
     if _ROMAN_H1_RE.match(single_line):
         return 1
-    if _CN_H1_RE.match(single_line) or (_KNOWN_H1_RE.match(single_line) and len(single_line) <= 45):
+    if (_CN_H1_RE.match(single_line) and len(single_line) <= 45) or (
+        _KNOWN_H1_RE.match(single_line) and len(single_line) <= 45
+    ):
         return 1 if ratio >= 1.15 or is_bold or len(single_line) <= 35 else 2
-    if _NUM_H3_RE.match(single_line) and (is_bold or ratio >= 1.02):
+    if _NUM_H3_RE.match(single_line) and (is_bold or ratio >= 1.02) and len(single_line) <= 65:
         return 3
-    if _NUM_H2_RE.match(single_line) and (is_bold or ratio >= 1.02):
+    if _NUM_H2_RE.match(single_line) and (is_bold or ratio >= 1.02) and len(single_line) <= 65:
         return 2
     if _LETTER_H2_RE.match(single_line) and (is_bold or ratio >= 0.98):
         return 2
-    if _CN_H2_RE.match(single_line) and (is_bold or ratio >= 1.05):
+    if _CN_H2_RE.match(single_line) and (is_bold or ratio >= 1.05) and len(single_line) <= 48:
         return 2
-    if _NUM_H1_RE.match(single_line) and (is_bold or ratio >= 1.08) and len(single_line) <= 80:
+    if _NUM_H1_RE.match(single_line) and (is_bold or ratio >= 1.08) and len(single_line) <= 65:
         return 1
 
     # Layer 3: Pure typographic hierarchy (font size jump or standalone bold ALL-CAPS section header)
@@ -1354,8 +1375,8 @@ class DocumentParser:
 
         for page_idx, page in enumerate(doc, start=1):
             page_height = float(page.rect.height) or 1.0
-            top_cut = page_height * 0.08
-            bottom_cut = page_height * 0.92
+            top_cut = page_height * 0.105
+            bottom_cut = page_height * 0.90
 
             text_dict = page.get_text("dict")
             for block in text_dict.get("blocks", []):
@@ -1397,11 +1418,203 @@ class DocumentParser:
         }
         return body_font_size, hf_blacklist, repeated_img_xrefs
 
+    def _extract_ruled_tables_fast(
+        self,
+        page: Any,
+        text_dict: dict[str, Any],
+        drawings: list[dict[str, Any]],
+    ) -> list[tuple[tuple[float, float, float, float], list[list[str]]]]:
+        """Pure-geometry fast ruled-table extractor (~5ms/page vs ~2.5s for PyMuPDF find_tables on CJK PDFs).
+
+        Extracts horizontal & vertical grid segments from `page.get_drawings()`, groups connected
+        table bounding boxes, snaps row/column gridlines, and assigns text spans from `text_dict`
+        directly into cells.
+        """
+        total_items = sum(len(d.get("items") or []) for d in drawings)
+        if total_items < 4:
+            return []
+
+        page_w = float(page.rect.width) or 600.0
+        page_h = float(page.rect.height) or 800.0
+        h_segs: list[tuple[float, float, float]] = []  # (x0, x1, y)
+        v_segs: list[tuple[float, float, float]] = []  # (x, y0, y1)
+
+        for d in drawings:
+            items = d.get("items") or []
+            for it in items:
+                op = it[0]
+                if op == "l":
+                    p1, p2 = it[1], it[2]
+                    x0, y0, x1, y1 = float(p1.x), float(p1.y), float(p2.x), float(p2.y)
+                    if abs(y1 - y0) <= 2.0 and abs(x1 - x0) >= 18.0:
+                        h_segs.append((min(x0, x1), max(x0, x1), (y0 + y1) / 2.0))
+                    elif abs(x1 - x0) <= 2.0 and abs(y1 - y0) >= 8.0:
+                        v_segs.append(((x0 + x1) / 2.0, min(y0, y1), max(y0, y1)))
+                elif op == "re":
+                    r = it[1]
+                    x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+                    rw, rh = x1 - x0, y1 - y0
+                    # Skip full-page decorative frames or tiny dots
+                    if rw >= page_w * 0.95 and rh >= page_h * 0.85:
+                        continue
+                    if rh <= 2.5 and rw >= 18.0:
+                        h_segs.append((x0, x1, (y0 + y1) / 2.0))
+                    elif rw <= 2.5 and rh >= 8.0:
+                        v_segs.append(((x0 + x1) / 2.0, y0, y1))
+                    elif rw >= 18.0 and rh >= 8.0:
+                        # Cell or table box rectangle -> contribute all 4 border edges
+                        h_segs.append((x0, x1, y0))
+                        h_segs.append((x0, x1, y1))
+                        v_segs.append((x0, y0, y1))
+                        v_segs.append((x1, y0, y1))
+
+        # Need at least 3 horizontal lines and 3 vertical lines for a closed ruled table
+        if len(h_segs) < 3 or len(v_segs) < 3:
+            return []
+
+        # Group overlapping/adjacent grid segments into distinct table Y-intervals
+        # (Vertical segments define contiguous vertical extent of each ruled table on the page)
+        v_segs.sort(key=lambda s: (s[1], s[2]))
+        y_bands: list[list[float]] = []
+        for _vx, vy0, vy1 in v_segs:
+            if not y_bands or vy0 > y_bands[-1][1] + 4.0:
+                y_bands.append([vy0, vy1])
+            else:
+                y_bands[-1][1] = max(y_bands[-1][1], vy1)
+
+        def _cluster_coords(vals: list[float], tol: float = 3.0) -> list[float]:
+            if not vals:
+                return []
+            s = sorted(vals)
+            groups: list[list[float]] = [[s[0]]]
+            for v in s[1:]:
+                if v - groups[-1][-1] <= tol:
+                    groups[-1].append(v)
+                else:
+                    groups.append([v])
+            return [sum(g) / len(g) for g in groups]
+
+        # Pre-collect horizontal text spans once
+        spans_xy: list[tuple[float, float, str]] = []
+        for blk in text_dict.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for line in blk.get("lines", []):
+                if not _is_horizontal_line(line):
+                    continue
+                for sp in line.get("spans", []):
+                    txt = str(sp.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    sb = sp.get("bbox", (0, 0, 0, 0))
+                    cx = (float(sb[0]) + float(sb[2])) / 2.0
+                    cy = (float(sb[1]) + float(sb[3])) / 2.0
+                    spans_xy.append((cx, cy, txt))
+
+        results: list[tuple[tuple[float, float, float, float], list[list[str]]]] = []
+        for band_y0, band_y1 in y_bands:
+            if band_y1 - band_y0 < 18.0:
+                continue
+            band_h = [s for s in h_segs if band_y0 - 3.0 <= s[2] <= band_y1 + 3.0]
+            band_v = [s for s in v_segs if s[2] >= band_y0 - 3.0 and s[1] <= band_y1 + 3.0]
+            if len(band_h) < 3 or len(band_v) < 3:
+                continue
+
+            xs = _cluster_coords([s[0] for s in band_v], tol=3.5)
+            ys = _cluster_coords([s[2] for s in band_h], tol=3.0)
+            # Filter tiny slivers
+            xs = [x for i, x in enumerate(xs) if i == 0 or (x - xs[i - 1]) >= 10.0]
+            ys = [y for i, y in enumerate(ys) if i == 0 or (y - ys[i - 1]) >= 7.0]
+            n_rows = len(ys) - 1
+            n_cols = len(xs) - 1
+            if n_rows < 2 or n_cols < 2 or n_cols > 24 or n_rows > 120:
+                continue
+
+            tx0, tx1, ty0, ty1 = xs[0], xs[-1], ys[0], ys[-1]
+            if (tx1 - tx0) < page_w * 0.25:
+                continue
+
+            # Populate cells from pre-collected spans
+            grid: list[list[list[tuple[float, float, str]]]] = [
+                [[] for _ in range(n_cols)] for _ in range(n_rows)
+            ]
+            hit_spans = 0
+            for cx, cy, txt in spans_xy:
+                if not (tx0 - 2.0 <= cx <= tx1 + 2.0 and ty0 - 2.0 <= cy <= ty1 + 2.0):
+                    continue
+                # Find row & col index
+                r_idx = -1
+                for ri in range(n_rows):
+                    if ys[ri] - 2.0 <= cy <= ys[ri + 1] + 2.0:
+                        r_idx = ri
+                        break
+                c_idx = -1
+                for ci in range(n_cols):
+                    if xs[ci] - 2.0 <= cx <= xs[ci + 1] + 2.0:
+                        c_idx = ci
+                        break
+                if r_idx >= 0 and c_idx >= 0:
+                    grid[r_idx][c_idx].append((cy, cx, txt))
+                    hit_spans += 1
+
+            if hit_spans < 4:
+                continue
+
+            raw_rows: list[list[str]] = []
+            for r_cells in grid:
+                row_strs: list[str] = []
+                for cell_spans in r_cells:
+                    if not cell_spans:
+                        row_strs.append("")
+                    else:
+                        cell_spans.sort(key=lambda t: (round(t[0] / 4.0), t[1]))
+                        merged_parts: list[str] = [cell_spans[0][2]]
+                        for prev_s, cur_s in itertools.pairwise(cell_spans):
+                            prev_txt = prev_s[2]
+                            cur_txt = cur_s[2]
+                            # Insert space between ASCII words, keep CJK characters tight
+                            if (
+                                prev_txt
+                                and cur_txt
+                                and prev_txt[-1].isascii()
+                                and cur_txt[0].isascii()
+                                and prev_txt[-1].isalnum()
+                                and cur_txt[0].isalnum()
+                            ):
+                                merged_parts.append(" ")
+                            merged_parts.append(cur_txt)
+                        row_strs.append("".join(merged_parts))
+                raw_rows.append(row_strs)
+
+            cleaned = _clean_table_rows(raw_rows)
+            if cleaned and len(cleaned) >= 2:
+                results.append(((tx0, ty0, tx1, ty1), cleaned))
+
+        return results
+
     def _extract_tables_from_page(
         self,
         page: Any,
+        text_dict: dict[str, Any] | None = None,
     ) -> list[tuple[tuple[float, float, float, float], list[list[str]]]]:
-        """Extract cleaned tables and their bboxes via PyMuPDF `find_tables()`."""
+        """Extract cleaned tables and their bboxes (fast ruled-grid first, PyMuPDF fallback)."""
+        try:
+            drawings = page.get_drawings() or []
+        except Exception:  # noqa: BLE001
+            drawings = []
+
+        total_items = sum(len(d.get("items") or []) for d in drawings)
+
+        # 1. Fast pure-geometry ruled-table extractor (~5ms/page; avoids 2.5s/page CJK find_tables lag)
+        if text_dict is not None and total_items >= 4:
+            fast_tables = self._extract_ruled_tables_fast(page, text_dict, drawings)
+            if fast_tables:
+                return fast_tables
+
+        # 2. Skip slow PyMuPDF find_tables() on pure-prose pages with almost no vector lines
+        if total_items < 3:
+            return []
+
         results: list[tuple[tuple[float, float, float, float], list[list[str]]]] = []
         try:
             finder = page.find_tables()
@@ -1431,20 +1644,20 @@ class DocumentParser:
         """Extract tables, layout-cleaned text blocks, headings, and optional figure descriptions."""
         page_width = float(page.rect.width) or 600.0
         page_height = float(page.rect.height) or 800.0
-        top_cut = page_height * 0.08
-        bottom_cut = page_height * 0.92
+        top_cut = page_height * 0.105
+        bottom_cut = page_height * 0.90
 
         raw_blocks: list[_RawBlock] = []
+        text_dict = page.get_text("dict")
 
         # 1. Tables first so we can exclude their text from prose extraction
-        extracted_tables = self._extract_tables_from_page(page)
+        extracted_tables = self._extract_tables_from_page(page, text_dict=text_dict)
         table_bboxes: list[tuple[float, float, float, float]] = []
         for bbox, rows in extracted_tables:
             table_bboxes.append(bbox)
             raw_blocks.append(_RawBlock(kind="table", bbox=bbox, table_rows=rows))
 
         # 2. Text blocks (with rotated watermark removal, span-gap spacing, table dedup & heading detection)
-        text_dict = page.get_text("dict")
         caption_candidates: list[tuple[tuple[float, float, float, float], str]] = []
 
         for block in text_dict.get("blocks", []):
@@ -1487,7 +1700,7 @@ class DocumentParser:
                 joined_flat in hf_blacklist or _is_page_number_line(joined_flat)
             ):
                 continue
-            if _is_page_number_line(joined_flat):
+            if _is_page_number_line(joined_flat) or _CN_CHECKBOX_NOISE_RE.match(joined_flat):
                 continue
 
             fixed_text = _unwrap_paragraph_lines(lines_out)
@@ -1965,16 +2178,25 @@ class DocumentParser:
                     pages=pages_out,
                 )
 
-            # Extract embedded PDF TOC bookmarks if present
+            # Extract embedded PDF TOC bookmarks if present (filtering noisy Word/OLE boilerplate)
             raw_toc = doc.get_toc(simple=True) or []
             toc_by_page: dict[int, list[tuple[int, str]]] = {}
             embedded_outline: list[tuple[int, str, int]] = []
             for entry in raw_toc:
                 if len(entry) >= 3:
                     lvl, title, pno = int(entry[0]), str(entry[1]).strip(), int(entry[2])
-                    if title and pno >= 1:
-                        embedded_outline.append((lvl, title, pno))
-                        toc_by_page.setdefault(pno, []).append((lvl, title))
+                    if (
+                        not title
+                        or pno < 1
+                        or len(title) > 48
+                        or title.endswith(("。", ".", "；", ";"))
+                        or _TOC_NOISE_RE.match(title)
+                        or _CN_CHECKBOX_NOISE_RE.match(title)
+                        or "保证年度报告内容" in title
+                    ):
+                        continue
+                    embedded_outline.append((lvl, title, pno))
+                    toc_by_page.setdefault(pno, []).append((lvl, title))
 
             body_font_size, hf_blacklist, repeated_img_xrefs = self._collect_pdf_stats(doc)
             vision_budget = [self.vision_max_calls_per_doc]

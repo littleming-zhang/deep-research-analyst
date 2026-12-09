@@ -60,10 +60,45 @@ _MULTI_PART_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_COMPARISON_CUE_RE = re.compile(
+    r"(?:对比|比较|异同|差异|区别|横向|纵向|分化|差距|变化趋势|变化轨迹|连续[两二三四五2-5]年|"
+    r"各自|相比|一方面|另一方面|"
+    r"\bcompare\b|\bcomparing\b|\bcomparison\b|\bdiffer(?:ence|s)?\b|\bboth\b|\bversus\b|\bvs\.?\b)",
+    re.IGNORECASE,
+)
+_YEAR_TOKEN_RE = re.compile(r"\b20[12]\d\b")
+_THREE_PLUS_CUE_RE = re.compile(
+    r"(?:三家|三年|三个|三方|连续三年|202\d\s*[、,，与和至\-—]\s*202\d\s*[、,，与和至\-—]\s*202\d)"
+)
+
+
+def _estimate_comparison_file_slots(query: str) -> int:
+    """估计对比类问题涉及的不同文档主体数（2 实体/年份保底 2 份文档，3+ 实体/年份保底 3 份文档）。"""
+    q = query.strip()
+    distinct_years = set(_YEAR_TOKEN_RE.findall(q))
+    if len(distinct_years) >= 3 or _THREE_PLUS_CUE_RE.search(q):
+        return 3
+    if len(distinct_years) == 2:
+        yrs = sorted(int(y) for y in distinct_years)
+        if yrs[-1] - yrs[0] >= 2 and any(k in q for k in ("至", "连续", "轨迹", "趋势")):
+            return 3
+    return 2
+
+
+def looks_like_comparison_query(query: str) -> bool:
+    """识别跨公司/跨年份多文档对比或纵向趋势类问题（区别于单文档内多指标提问）。"""
+    q = query.strip()
+    if _COMPARISON_CUE_RE.search(q):
+        return True
+    distinct_years = set(_YEAR_TOKEN_RE.findall(q))
+    return len(distinct_years) >= 2
+
 
 def looks_like_multi_part_query(query: str) -> bool:
     """保守识别复合/多跳/对比类问句，避免高置信早停误伤需要第 2 轮补查的多证据题。"""
     q = query.strip()
+    if looks_like_comparison_query(q):
+        return True
     if q.count("?") + q.count("？") >= 2:
         return True
     if _MULTI_PART_CUE_RE.search(q):
@@ -76,7 +111,8 @@ _HIGH_SIGNAL_SECTION_RE = re.compile(
     r"consolidated\s+statement|balance\s+sheet|cash\s+flow|legal\s+proceeding|"
     r"risk\s+factor|segment|geographic|income\s+tax|md&a|management.?s\s+discussion|"
     r"\bchapter\s+\d+\b|\bsection\s+\d+\b|\bappendix\b|"
-    r"第[一二三四五六七八九十百0-9]+[章节编条]|附注|财务报表|诉讼|分部)",
+    r"第[一二三四五六七八九十百0-9]+[章节编条]|附注|财务报表|诉讼|分部|"
+    r"主要会计数据|财务指标|合并利润表|合并资产负债表|合并现金流量表|研发投入|经营情况讨论与分析|管理层讨论与分析)",
     re.IGNORECASE,
 )
 
@@ -245,9 +281,20 @@ def _apply_page_diversity_cap(
     ranked: list[tuple[RetrievedChunk, str]],
     top_k: int,
     max_per_page: int = 2,
+    *,
+    ensure_file_diversity: bool = False,
+    diverse_file_slots: int = 3,
 ) -> list[tuple[RetrievedChunk, str]]:
-    """同页防霸榜多样性控制：多页文档中单页最多占 `max_per_page` 个前排席位（单页 Markdown/TXT 不限流）。"""
-    if max_per_page <= 0 or len(ranked) <= top_k:
+    """同页防霸榜 + 跨文档对比多样性保护：
+
+    1. 当 `ensure_file_diversity=True`（多公司/多年份对比问题）且候选池包含 >=2 份高相关不同文档时，
+       首轮先为得分 >= max(0.55, top1 * 0.78) 的前 `diverse_file_slots`（2 或 3）份不同文档各保底 1 个最高分块，
+       防止单份年报独占 Top-5 槽位而把被对比的另 1~2 份年报挤到 Rank 6~8，同时避免低分无关文件插队；
+    2. 其余槽位按原始精排得分顺位补齐，并对多页文档施加单页最多 `max_per_page` 块的防霸榜限制。
+    """
+    if not ranked:
+        return []
+    if max_per_page <= 0 and not ensure_file_diversity:
         return ranked[:top_k]
 
     pages_by_file: dict[str, set[int]] = {}
@@ -255,27 +302,57 @@ def _apply_page_diversity_cap(
         if ch.page is not None:
             pages_by_file.setdefault(ch.file_id, set()).add(ch.page)
     multi_page_files = {fid for fid, pages in pages_by_file.items() if len(pages) >= 2}
-    if not multi_page_files:
-        return ranked[:top_k]
 
     selected: list[tuple[RetrievedChunk, str]] = []
-    deferred: list[tuple[RetrievedChunk, str]] = []
-    counts: dict[tuple[str, int], int] = {}
+    selected_ids: set[str] = set()
+    page_counts: dict[tuple[str, int], int] = {}
 
+    if ensure_file_diversity and top_k >= 3:
+        distinct_files = list(dict.fromkeys(ch.file_id for ch, _ in ranked if ch.file_id))
+        if len(distinct_files) >= 2:
+            top1_score = max((ch.score for ch, _ in ranked), default=0.0)
+            score_floor = max(0.55, top1_score * 0.78)
+            max_diverse_files = min(max(2, diverse_file_slots), top_k, len(distinct_files))
+            seen_files: set[str] = set()
+            for pair in ranked:
+                ch = pair[0]
+                if not ch.file_id or ch.file_id in seen_files:
+                    continue
+                if ch.score < score_floor:
+                    continue
+                seen_files.add(ch.file_id)
+                selected.append(pair)
+                selected_ids.add(ch.chunk_id)
+                if ch.file_id in multi_page_files and ch.page is not None:
+                    key = (ch.file_id, ch.page)
+                    page_counts[key] = page_counts.get(key, 0) + 1
+                if len(seen_files) >= max_diverse_files:
+                    break
+
+    if len(selected) >= top_k:
+        return selected[:top_k]
+
+    deferred: list[tuple[RetrievedChunk, str]] = []
     for pair in ranked:
         ch = pair[0]
-        if ch.file_id in multi_page_files and ch.page is not None:
+        if ch.chunk_id in selected_ids:
+            continue
+        if max_per_page > 0 and ch.file_id in multi_page_files and ch.page is not None:
             key = (ch.file_id, ch.page)
-            if counts.get(key, 0) >= max_per_page:
+            if page_counts.get(key, 0) >= max_per_page:
                 deferred.append(pair)
                 continue
-            counts[key] = counts.get(key, 0) + 1
+            page_counts[key] = page_counts.get(key, 0) + 1
         selected.append(pair)
+        selected_ids.add(ch.chunk_id)
         if len(selected) >= top_k:
             return selected
 
     for pair in deferred:
+        if pair[0].chunk_id in selected_ids:
+            continue
         selected.append(pair)
+        selected_ids.add(pair[0].chunk_id)
         if len(selected) >= top_k:
             break
     return selected
@@ -326,33 +403,54 @@ def merge_and_rerank_pool(
     for ch, src_q in (preserved_pairs or [])[:top_k]:
         by_id.setdefault(ch.chunk_id, (ch, src_q))
 
-    # 2. 合入跨查询 RRF 融合候选
-    for ch, src_q in fused:
-        by_id.setdefault(ch.chunk_id, (ch, src_q))
-
-    # 3. 确保定向精读（read_section / read_pages）读出的块进入 Cross-Encoder 终局候选池
+    # 2. 优先确保定向精读（read_section / read_pages）读出的块进入 Cross-Encoder 终局候选池，避免被截断
     for label, chunks in direct_read_hits:
         for ch in chunks:
             by_id.setdefault(ch.chunk_id, (ch, label))
 
+    # 3. 合入跨查询 RRF 融合候选
+    for ch, src_q in fused:
+        by_id.setdefault(ch.chunk_id, (ch, src_q))
+
     if not by_id:
         return [], False
 
+    is_comparison = looks_like_comparison_query(orig_query)
+    diverse_slots = _estimate_comparison_file_slots(orig_query) if is_comparison else 0
     candidates = [pair[0] for pair in by_id.values()]
     src_map = {cid: pair[1] for cid, pair in by_id.items()}
     rerank_fn = getattr(rag, "rerank_chunks", None)
     if callable(rerank_fn) and len(candidates) > 1:
-        rerank_k = min(len(candidates[:28]), max(top_k * 2, 14))
+        max_pool = 32
+        rerank_k = min(len(candidates[:max_pool]), max(top_k * 2, 16))
         reranked, used_rr = rerank_fn(
             query=orig_query,
-            chunks=candidates[:28],
+            chunks=candidates[:max_pool],
             top_k=rerank_k,
         )
         ranked_pairs = [(ch, src_map.get(ch.chunk_id, orig_query)) for ch in reranked]
-        return _apply_page_diversity_cap(ranked_pairs, top_k=top_k, max_per_page=max_per_page), used_rr
+        return (
+            _apply_page_diversity_cap(
+                ranked_pairs,
+                top_k=top_k,
+                max_per_page=max_per_page,
+                ensure_file_diversity=is_comparison,
+                diverse_file_slots=diverse_slots,
+            ),
+            used_rr,
+        )
 
     ordered = list(by_id.values())
-    return _apply_page_diversity_cap(ordered, top_k=top_k, max_per_page=max_per_page), False
+    return (
+        _apply_page_diversity_cap(
+            ordered,
+            top_k=top_k,
+            max_per_page=max_per_page,
+            ensure_file_diversity=is_comparison,
+            diverse_file_slots=diverse_slots,
+        ),
+        False,
+    )
 
 
 def _serialize_evidence_item(chunk: RetrievedChunk, source_query: str) -> dict[str, Any]:
@@ -464,7 +562,9 @@ def build_rag_researcher_subgraph(services: ServiceContainer):
                             section_filter=sec_filter or None,
                         )
                     )
-                sub_queries = sub_queries[: rag_cfg.max_sub_queries]
+                is_comp = looks_like_comparison_query(task.query)
+                eff_max_sub = max(rag_cfg.max_sub_queries, 3) if is_comp else rag_cfg.max_sub_queries
+                sub_queries = sub_queries[:eff_max_sub]
                 # 原始问题保底查询：同样覆盖全部授权文件且不做章节过滤
                 orig_q = task.query.strip()
                 anchor_files = resolve_anchor_file_ids(sub_queries, allowed_file_ids)
@@ -478,8 +578,11 @@ def build_rag_researcher_subgraph(services: ServiceContainer):
                         target_file_ids=anchor_files,
                         section_filter=None,
                     )
-                    if len(sub_queries) >= rag_cfg.max_sub_queries and rag_cfg.max_sub_queries >= 2:
-                        sub_queries = [*sub_queries[: rag_cfg.max_sub_queries - 1], anchor]
+                    # 多主体/多年份对比题保留全部 3 条拆分子查询 + 追加原问题锚点（最多 4 条），绝不丢弃第 3 个对比主体
+                    if is_comp:
+                        sub_queries.append(anchor)
+                    elif len(sub_queries) >= eff_max_sub >= 2:
+                        sub_queries = [*sub_queries[: eff_max_sub - 1], anchor]
                     else:
                         sub_queries.append(anchor)
             except Exception as exc:  # noqa: BLE001
@@ -653,14 +756,14 @@ def build_rag_researcher_subgraph(services: ServiceContainer):
         if not rag_cfg.enable_query_rewrite or hop_count >= max_hops or not context:
             return {"is_sufficient": True, "pending_queries": []}
 
-        # 安全早停快路径：首轮终局精排已高置信命中且非复合/多跳问句 -> 直接跳过多余的第 2 轮自检 LLM
+        # 安全早停快路径：首轮终局精排已高置信命中且非多主体/多年份对比问句 -> 直接跳过多余的第 2 轮自检 LLM
         evidence_items = state.get("collected_evidence") or []
         top_score = max((float(item.get("score", 0.0)) for item in evidence_items), default=0.0)
         if (
             rag_cfg.enable_hop_early_exit
             and len(evidence_items) >= 2
             and top_score >= rag_cfg.hop_early_exit_score
-            and not looks_like_multi_part_query(task.query)
+            and not looks_like_comparison_query(task.query)
         ):
             logger.info(
                 "RAG 首轮高置信早停（top_score=%.3f >= %.2f），跳过第 2 轮自检 LLM",

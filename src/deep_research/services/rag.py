@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import random
 import re
 import threading
 import time
@@ -172,10 +173,35 @@ class RerankerProvider(Protocol):
     def rerank(self, query: str, documents: list[str], top_n: int) -> list[tuple[int, float]]: ...
 
 
+def _retry_delay_seconds(attempt: int, response: httpx.Response | None = None) -> float:
+    """Compute bounded exponential backoff with jitter, honoring Retry-After when present."""
+    if response is not None:
+        raw_ra = response.headers.get("Retry-After")
+        if raw_ra:
+            try:
+                return max(0.2, min(30.0, float(raw_ra)))
+            except ValueError:
+                pass
+    return min(16.0, 0.8 * (2**attempt)) + random.uniform(0.05, 0.45)
+
+
+def _format_http_error(prefix: str, resp: httpx.Response) -> str:
+    """Format HTTP error with a compact snippet of the upstream JSON/text body for diagnosis."""
+    body_snippet = ""
+    try:
+        body_snippet = re.sub(r"\s+", " ", (resp.text or "")).strip()[:300]
+    except Exception:  # noqa: BLE001
+        body_snippet = ""
+    if body_snippet:
+        return f"{prefix} HTTP {resp.status_code}: {body_snippet}"
+    return f"{prefix} HTTP {resp.status_code}"
+
+
 class DashScopeEmbeddingProvider:
     """Alibaba Cloud Bailian OpenAI-compatible Embedding client (batched at 10 per request)."""
 
     MAX_BATCH_SIZE = 10  # DashScope text-embedding-v3 hard limit per request
+    MAX_INPUT_CHARS = 7000  # Keep safely within 8192-token limit per text
 
     def __init__(
         self,
@@ -183,7 +209,7 @@ class DashScopeEmbeddingProvider:
         base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1",
         model: str = "text-embedding-v3",
         timeout_seconds: int = 30,
-        max_retries: int = 2,
+        max_retries: int = 6,
         http_client: httpx.Client | None = None,
     ) -> None:
         self.api_key = api_key.strip()
@@ -198,7 +224,11 @@ class DashScopeEmbeddingProvider:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        payload = {"model": self.model, "input": batch}
+        sanitized_batch = [
+            (t[: self.MAX_INPUT_CHARS] if len(t) > self.MAX_INPUT_CHARS else t) if t and t.strip() else " "
+            for t in batch
+        ]
+        payload = {"model": self.model, "input": sanitized_batch}
 
         last_exc: Exception | None = None
         started = time.perf_counter()
@@ -217,15 +247,20 @@ class DashScopeEmbeddingProvider:
 
                 if resp.status_code in {429, 500, 502, 503, 504}:
                     raise httpx.HTTPStatusError(
-                        f"DashScope Embedding transient HTTP {resp.status_code}",
+                        _format_http_error("DashScope Embedding transient", resp),
                         request=resp.request,
                         response=resp,
                     )
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        _format_http_error("DashScope Embedding", resp),
+                        request=resp.request,
+                        response=resp,
+                    )
                 body = resp.json()
                 usage_tokens = int((body.get("usage") or {}).get("total_tokens") or 0)
                 if usage_tokens <= 0:
-                    usage_tokens = max(1, sum(len(t) for t in batch) // 2)
+                    usage_tokens = max(1, sum(len(t) for t in sanitized_batch) // 2)
                 record_tool_call(
                     "rag.embedding",
                     duration_ms=(time.perf_counter() - started) * 1000.0,
@@ -235,9 +270,13 @@ class DashScopeEmbeddingProvider:
                 return [item["embedding"] for item in items]
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_exc = exc
-                if attempt >= self.max_retries:
+                resp_obj = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+                is_transient = not isinstance(exc, httpx.HTTPStatusError) or (
+                    resp_obj is not None and resp_obj.status_code in {429, 500, 502, 503, 504}
+                )
+                if not is_transient or attempt >= self.max_retries:
                     break
-                time.sleep(0.5 * (2**attempt))
+                time.sleep(_retry_delay_seconds(attempt, resp_obj))
 
         record_tool_call(
             "rag.embedding",
@@ -264,13 +303,14 @@ class DashScopeReranker:
     """Alibaba Cloud Bailian text-rerank API client (`qwen3-rerank` / `gte-rerank-v2`)."""
 
     ENDPOINT = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+    MAX_DOC_CHARS = 3800  # Keep individual documents well within model token budget
 
     def __init__(
         self,
         api_key: str,
         model: str = "qwen3-rerank",
         timeout_seconds: int = 30,
-        max_retries: int = 2,
+        max_retries: int = 4,
         http_client: httpx.Client | None = None,
     ) -> None:
         self.api_key = api_key.strip()
@@ -286,10 +326,14 @@ class DashScopeReranker:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
+        sanitized_docs = [
+            (d[: self.MAX_DOC_CHARS] if len(d) > self.MAX_DOC_CHARS else d) if d and d.strip() else " "
+            for d in documents
+        ]
         payload = {
             "model": self.model,
-            "input": {"query": query, "documents": documents},
-            "parameters": {"top_n": min(top_n, len(documents)), "return_documents": False},
+            "input": {"query": (query or " ").strip() or " ", "documents": sanitized_docs},
+            "parameters": {"top_n": min(top_n, len(sanitized_docs)), "return_documents": False},
         }
         last_exc: Exception | None = None
         started = time.perf_counter()
@@ -305,11 +349,16 @@ class DashScopeReranker:
 
                 if resp.status_code in {429, 500, 502, 503, 504}:
                     raise httpx.HTTPStatusError(
-                        f"DashScope Rerank transient HTTP {resp.status_code}",
+                        _format_http_error("DashScope Rerank transient", resp),
                         request=resp.request,
                         response=resp,
                     )
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        _format_http_error("DashScope Rerank", resp),
+                        request=resp.request,
+                        response=resp,
+                    )
                 results = resp.json().get("output", {}).get("results", [])
                 record_tool_call(
                     "rag.rerank",
@@ -319,8 +368,9 @@ class DashScopeReranker:
                 return [(int(r["index"]), float(r["relevance_score"])) for r in results]
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_exc = exc
+                resp_obj = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
                 is_transient = not isinstance(exc, httpx.HTTPStatusError) or (
-                    exc.response is not None and exc.response.status_code in {429, 500, 502, 503, 504}
+                    resp_obj is not None and resp_obj.status_code in {429, 500, 502, 503, 504}
                 )
                 if not is_transient or attempt >= self.max_retries:
                     record_tool_call(
@@ -329,8 +379,8 @@ class DashScopeReranker:
                         units=len(documents),
                         error=True,
                     )
-                    raise
-                time.sleep(0.5 * (2**attempt))
+                    raise RuntimeError(f"阿里云百炼 Rerank 调用失败: {exc}") from exc
+                time.sleep(_retry_delay_seconds(attempt, resp_obj))
 
         record_tool_call(
             "rag.rerank",

@@ -475,3 +475,38 @@ def test_rag_rewrite_receives_all_ten_documents_without_three_doc_truncation(tmp
     assert len(notes) == 1
     assert notes[0].status == "found"
     assert any(gc.file_id == "doc_10" and "100%" in gc.evidence_text for gc in notes[0].grounded_claims)
+
+
+def test_comparison_query_detection_and_file_diversity_cap() -> None:
+    """验证跨公司/跨年份对比问句识别与 Top-5 多文档多样性保底逻辑，且不误伤单文档多指标查询。"""
+    from deep_research.graph.subgraphs.rag_researcher import (
+        _apply_page_diversity_cap,
+        looks_like_comparison_query,
+    )
+
+    # 单文档多指标查询不应被误判为跨文档对比
+    assert not looks_like_comparison_query(
+        "根据金山办公2025年年度报告，该公司2025年的营业收入、归母净利润以及经营现金流分别是多少？"
+    )
+    # 跨公司 / 跨年份对比应准确识别
+    assert looks_like_comparison_query(
+        "横向对比金山办公、用友网络与科大讯飞三家企业2025年的研发费用与营收水平。"
+    )
+    assert looks_like_comparison_query(
+        "宁德时代2023年至2025年营业收入与归母净利润呈现怎样的变化轨迹？"
+    )
+
+    # 模拟 3 份年报进入精排池：f1 占 3 槽、f2 占 2 槽，f3 高相关块排在第 6
+    ranked = [
+        (RetrievedChunk(chunk_id="c1", file_id="f1", filename="2025.pdf", page=7, content="2025", score=0.90), "q1"),
+        (RetrievedChunk(chunk_id="c2", file_id="f2", filename="2024.pdf", page=7, content="2024", score=0.82), "q2"),
+        (RetrievedChunk(chunk_id="c3", file_id="f2", filename="2024.pdf", page=124, content="2024b", score=0.81), "q2"),
+        (RetrievedChunk(chunk_id="c4", file_id="f1", filename="2025.pdf", page=118, content="2025b", score=0.80), "q1"),
+        (RetrievedChunk(chunk_id="c5", file_id="f1", filename="2025.pdf", page=119, content="2025c", score=0.79), "q1"),
+        (RetrievedChunk(chunk_id="c6", file_id="f3", filename="2023.pdf", page=9, content="2023", score=0.77), "q3"),
+    ]
+    diversified = _apply_page_diversity_cap(ranked, top_k=5, max_per_page=2, ensure_file_diversity=True)
+    top5_files = {ch.file_id for ch, _ in diversified}
+    assert top5_files == {"f1", "f2", "f3"}
+    assert [ch.chunk_id for ch, _ in diversified[:3]] == ["c1", "c2", "c6"]
+

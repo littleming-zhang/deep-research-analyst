@@ -85,7 +85,7 @@ class RAGSettings(BaseModel):
     max_sub_queries: int = Field(default=3, ge=1, le=5)
     max_retrieval_hops: int = Field(default=2, ge=1, le=4)
     enable_hop_early_exit: bool = True
-    hop_early_exit_score: float = Field(default=0.90, ge=0.0, le=1.0)
+    hop_early_exit_score: float = Field(default=0.86, ge=0.0, le=1.0)
     section_min_rerank_score: float = Field(default=0.45, ge=0.0, le=1.0)
     bm25_top_k: int = Field(default=12, ge=3, le=50)
     vector_top_k: int = Field(default=12, ge=3, le=50)

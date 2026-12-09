@@ -132,7 +132,7 @@ uv run ruff check src tests scripts
 cd frontend && npm run build
 ```
 
-- **最新实测结果**：`pytest -q` **128 passed, 2 skipped, 0 failed**；`ruff check` **0 errors**；前端 `tsc -b && vite build` **0 errors**。
+- **最新实测结果**：`pytest -q` **129 passed, 2 skipped, 0 failed**；`ruff check` **0 errors**；前端 `tsc -b && vite build` **0 errors**。
 
 ### 2. 企业经营分析 4 维自动化 Benchmark（离线零 Token）
 
@@ -175,7 +175,38 @@ uv run python scripts/run_rag_eval.py --suite all --scope global
 
 > 在最难的 `finance_macro`（含 26 道官方 FinanceBench 10-K 财报题）切片上，`A1/A2` 将 `Hit@5` 从基线 `58.8%` 提升至 **`82.4%`**（页码命中率 `PgHit@5 = 88.2%`），`Recall@5` 从 `0.554` 提升至 **`0.779`（+0.225）**。
 
-### 4. 深度联网研究对比评测（Baseline vs Deep Web Researcher）
+### 4. A 股真实上市公司年报专属 RAG 消融评测（15 份年报 / 3,681 页 / 45 题）
+
+针对 5 家 A 股上市公司（金山办公、用友网络、科大讯飞、宁德时代、贵州茅台）2023–2025 年共 **15 份真实巨潮年报 PDF（3,681 页）**，我们专项修复了 7 项中文年报解析与分块问题（新增纯几何快速有框表解析器 `_extract_ruled_tables_fast`，15 份全量解析耗时从 >1 小时降至 **2 分 06 秒**；过滤 OLE 脏书签、页眉、`11 / 262` 斜杠页码与复选框噪声；修复中文日期/金额误判标题），并构建了 45 题解耦评测集 `cn_annual_v1`（`table_qa` 15 / `multi_hop` 10 / `section_specific` 8 / `semantic_paraphrase` 7 / `exact_code` 5）：
+
+```bash
+# 生成 45 题 A 股年报专属评测集与语料清单
+uv run python scripts/build_cn_annual_eval.py
+
+# 全量 9 组 Live API 消融评测（跨全部 15 份 3,681 页全局检索，自动复用 SQLite 向量/精排缓存）
+uv run python scripts/run_rag_eval.py \
+  --dataset data/eval/datasets/cn_annual_v1.jsonl \
+  --manifest data/real_annual_reports/eval_manifest.json \
+  --suite all --scope global
+```
+
+**实测消融结果（`scope=global`，`LIVE API: DashScope text-embedding-v3 + qwen3-rerank`）**：
+
+| 实验组 | 层级 | Hit@1 | Hit@3 | Hit@5 | Recall@5 | MRR@5 | NDCG@5 | ΔNDCG@5 | Avg Hops |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `V0_legacy_flat` | 分块基线 | 0.267 | 0.400 | 0.489 | 0.456 | 0.342 | 0.351 | BASE | 1.00 |
+| `V1_struct_chunk` | 结构化切块（无前缀） | 0.156 | 0.356 | 0.400 | 0.374 | 0.254 | 0.281 | -0.070 | 1.00 |
+| `V2_parent_child` | 父子块（无前缀） | 0.156 | 0.311 | 0.356 | 0.356 | 0.233 | 0.264 | -0.087 | 1.00 |
+| `R0_bm25_only` | 纯 BM25（+上下文前缀） | 0.111 | 0.200 | 0.289 | 0.289 | 0.173 | 0.202 | -0.149 | 1.00 |
+| `R1_vector_only` | 纯向量（+上下文前缀） | 0.156 | 0.222 | 0.333 | 0.326 | 0.212 | 0.241 | -0.110 | 1.00 |
+| `R2_hybrid_rrf` | BM25 + 向量 RRF | 0.311 | 0.400 | 0.467 | 0.467 | 0.360 | 0.386 | +0.035 | 1.00 |
+| `R3_hybrid_rerank` | 混合检索 + Rerank | 0.400 | 0.644 | 0.644 | 0.626 | 0.507 | 0.526 | +0.176 | 1.00 |
+| `A1_rewrite_routing` | + 查询改写与章节路由 | 0.467 | **0.822** | **0.867** | 0.796 | 0.640 | 0.657 | +0.306 | 1.00 |
+| **`A2_multi_hop`** | **+ 迭代多跳与跨文档多样性保护** | **0.489** | 0.800 | 0.844 | **0.811** | **0.643** | **0.674** | **+0.323** | **1.11** |
+
+> **关键发现**：① 多公司/多年份年报全局检索中，「去页眉」必须与「`[文档|章节|页码]` 上下文前缀」成对开启（`V2` 去页眉但无前缀时 `NDCG@5=0.264`，补上前缀后 `R3` 跃升至 **`0.526`**）；② 双路 RRF（`0.386`）显著高于纯 BM25（`0.202`）与纯向量（`0.241`），叠加 `qwen3-rerank` 再涨 `+0.140`；③ `A2_multi_hop` 经冲刺优化（跨文档对比多样性保底 + 保留 3 拆分子查询+锚点 + 单主体早停保护）后，在 `exact_code`（`1.000`）、`section_specific`（`1.000 / 0.908`）保持满分的同时，整体 `Recall@5` / `NDCG@5` 全面反超 `A1`（`multi_hop` 对比题较 `R3` 提升超 **4.5 倍**，`Recall@5` 从 `0.117` → **`0.550`**，`NDCG@5` 从 `0.126` → **`0.533`**）。
+
+### 5. 深度联网研究对比评测（Baseline vs Deep Web Researcher）
 
 ```bash
 uv run python scripts/eval_web_research.py --limit 3
@@ -208,5 +239,5 @@ uv run python scripts/eval_web_research.py --limit 3
 │   ├── prompts/                              # 通用与经分双剧本提示词
 │   ├── services/                             # 搜索、网页深抓、文档解析、分块、Hybrid RAG、Docker 沙箱
 │   └── web/                                  # FastAPI 路由（runs、domain、reports、ppt skills/templates、selection-chat）
-└── tests/                                    # 128 项全链路单元、工作流、导出、接口与新能力回归测试
+└── tests/                                    # 129 项全链路单元、工作流、导出、接口与新能力回归测试
 ```

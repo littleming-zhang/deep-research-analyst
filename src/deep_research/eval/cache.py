@@ -15,7 +15,7 @@ import json
 import math
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -191,17 +191,25 @@ class CachedEmbeddingProvider:
                     vecs = self.inner.embed_documents(b_texts)
                     return list(zip(b_keys, vecs, strict=True))
 
-                # Flush to SQLite in waves so progress persists even on interruption
+                # Flush each completed batch to SQLite immediately so progress persists even on failure
                 wave_size = self.max_workers * 4
                 with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
                     for w_start in range(0, len(batches), wave_size):
                         wave = batches[w_start : w_start + wave_size]
-                        wave_items: list[tuple[str, list[float]]] = []
-                        for res in pool.map(_run_batch, wave):
-                            wave_items.extend(res)
-                        self._store.put_embeddings(wave_items)
-                        for k, v in wave_items:
-                            cached[k] = v
+                        futures = [pool.submit(_run_batch, pair) for pair in wave]
+                        first_err: Exception | None = None
+                        for fut in as_completed(futures):
+                            try:
+                                batch_items = fut.result()
+                            except Exception as exc:  # noqa: BLE001
+                                if first_err is None:
+                                    first_err = exc
+                                continue
+                            self._store.put_embeddings(batch_items)
+                            for k, v in batch_items:
+                                cached[k] = v
+                        if first_err is not None:
+                            raise first_err
 
         return [cached[k] for k in keys]
 
